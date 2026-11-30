@@ -1303,6 +1303,9 @@ private fun <T> NavAnimatedOverlay(
     var swipeOffset by remember(gestureIdentity) { mutableFloatStateOf(0f) }
     var swipeSettling by remember(gestureIdentity) { mutableStateOf(false) }
     var swipeCommitted by remember(gestureIdentity) { mutableStateOf(false) }
+    // Keep the completed profile hidden even if clearing its navigation state
+    // changes the animation key before AnimatedVisibility disposes its content.
+    var profileSwipeHidden by remember { mutableStateOf(false) }
     var swipeCardReturn by remember(gestureIdentity) { mutableFloatStateOf(0f) }
     val isSwiping by remember(gestureIdentity) { derivedStateOf { swipeOffset > 0f || swipeSettling } }
     val isReturningCard by remember(gestureIdentity) { derivedStateOf { swipeCardReturn > 0f } }
@@ -1320,6 +1323,9 @@ private fun <T> NavAnimatedOverlay(
         displayed = target
     }
     val overlayVisible = visible ?: (target != null)
+    LaunchedEffect(target, overlayVisible, animationKey) {
+        if (target != null && overlayVisible) profileSwipeHidden = false
+    }
     // 栈内仍挂载（target != null）但被上层盖住时，保持组合树不销毁，避免 LazyList 滚动位置丢失。
     val avVisible = target != null || overlayVisible
     val transitionIdentity = animationKey ?: target
@@ -1385,6 +1391,7 @@ private fun <T> NavAnimatedOverlay(
             )
         }
         swipeCommitted = true
+        if (navKind is NavOverlayKind.VisitedProfile) profileSwipeHidden = true
         latestPageBack?.invoke()
     }
     LaunchedEffect(commitPageReturn, transitionIdentity) {
@@ -1481,6 +1488,7 @@ private fun <T> NavAnimatedOverlay(
                     }
                     if (commit) {
                         swipeCommitted = true
+                        if (navKind is NavOverlayKind.VisitedProfile) profileSwipeHidden = true
                         latestPageBack?.invoke()
                     } else {
                         swipeSettling = false
@@ -1637,8 +1645,8 @@ private fun <T> NavAnimatedOverlay(
         )
     // Keep pixels/input only while a page is visible or actually animating.
     // `displayed` may outlive the visual exit for deferred navigation cleanup.
-    if (avVisible || transitionState.currentState || !transitionState.isIdle ||
-        detailExitHandoffHold || detailReturnHandoffPending) {
+    if (!profileSwipeHidden && (avVisible || transitionState.currentState || !transitionState.isIdle ||
+        detailExitHandoffHold || detailReturnHandoffPending)) {
     Box(modifier.graphicsLayer {
         val isRetainedPageUnderProfile = (navKind is NavOverlayKind.Detail || navKind is NavOverlayKind.FollowList) &&
             (pendingEnterKind is NavOverlayKind.VisitedProfile || pendingExitKind is NavOverlayKind.VisitedProfile)
@@ -5368,7 +5376,7 @@ fun WeiboApp() {
         navigate()
     }
 
-    fun popNavigation(): Boolean {
+    fun popNavigation(completedProfileSwipe: Boolean = false): Boolean {
         if (navStack.isEmpty()) return false
         preparedDetailEntryKey = null
         val exitingKind = navOverlayStack.lastOrNull()
@@ -5379,6 +5387,7 @@ fun WeiboApp() {
         // Leaving it pending makes feedUiOnTop permanently false when returning home.
         navExitPendingKind = exitingKind?.takeUnless {
             it == NavOverlayKind.TabSwitch ||
+                (completedProfileSwipe && it is NavOverlayKind.VisitedProfile) ||
                 (albumDetailSwipeReturn && it is NavOverlayKind.Detail &&
                     navOverlayStack.dropLast(1).lastOrNull() is NavOverlayKind.Detail)
         }
@@ -5443,6 +5452,7 @@ fun WeiboApp() {
             bottomBarVisible = previous.bottomBarVisible
             minePagerPage = previous.minePagerPage
             suppressNextBottomBarAutoShow = true
+            if (completedProfileSwipe) flushDeferredNavRestore()
             return true
         }
         if (exitingKind is NavOverlayKind.Detail && previous.detail == null &&
@@ -9112,14 +9122,15 @@ fun WeiboApp() {
                     navKind = visitedProfileNavKind,
                     immediateEnter = true,
                     onSwipeBack = {
-                        if (navOverlayStack.lastOrNull() is NavOverlayKind.VisitedProfile &&
-                            (navOverlayStack.dropLast(1).lastOrNull() is NavOverlayKind.VisitedProfile ||
-                                (navOverlayStack.dropLast(1).lastOrNull() is NavOverlayKind.Detail &&
-                                    navOverlayStack.dropLast(2).any { it is NavOverlayKind.VisitedProfile }))) {
-                            // The gesture already moved the outgoing page fully offscreen.
-                            // Restore its parent without starting a second exit animation.
-                            navigateBack()
-                        } else closeVisitedProfile()
+                        // The interactive transition has already finished moving both
+                        // pages. Pop directly for every parent, including the home feed.
+                        if (navOverlayStack.lastOrNull() is NavOverlayKind.VisitedProfile) {
+                            if (videoPlaybackCoordinator.activeKey != null) {
+                                videoPlaybackCoordinator.pauseAll()
+                                videoPlaybackCoordinator.activeKey = null
+                            }
+                            popNavigation(completedProfileSwipe = true)
+                        }
                     },
                     // Keep profile right-swipe navigation on the posts tab, but
                     // exclude media thumbnails and seek bars through the bounds
