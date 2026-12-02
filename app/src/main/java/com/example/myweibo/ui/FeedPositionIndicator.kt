@@ -115,10 +115,10 @@ internal fun BoxScope.FeedPositionIndicator(
         val currentTravel by rememberUpdatedState(travel)
         val currentThumbHeight by rememberUpdatedState(thumbHeight)
         val hitHeight = with(density) { 52.dp.toPx() }
-        Box(
+        if (visible || dragging) Box(
             Modifier.align(Alignment.TopEnd)
                 .offset { IntOffset(0, (thumbTop - (hitHeight - thumbHeight) / 2f).roundToInt()) }
-                .size(44.dp, 52.dp)
+                .size(24.dp, 52.dp)
                 .onGloballyPositioned { coordinates.thumb = it }
                 .graphicsLayer { alpha = reveal }
                 .pointerInput(state, visible) {

@@ -1958,6 +1958,7 @@ private class VideoControlState(initiallyVisible: Boolean) {
 }
 
 private class VideoPlaybackCoordinator {
+    val inlineVideoDimensions = mutableMapOf<String, Pair<Int, Int>>()
     var activeKey by mutableStateOf<String?>(null)
     var fullscreenKey by mutableStateOf<String?>(null)
     val positions = mutableStateMapOf<String, Long>()
@@ -2185,6 +2186,10 @@ private class VideoPlaybackCoordinator {
 
     fun completeDetailPlaybackHandoff(playbackKey: String) {
         if (pendingPeekHandoffKey?.let { matchesPlaybackKey(it, playbackKey) } == true) {
+            // Quoted cards and the original detail intentionally have distinct
+            // surface owners. Transfer playback ownership before clearing the
+            // temporary handoff, otherwise the detail immediately becomes inactive.
+            activeKey = playbackKey
             pendingPeekHandoffKey = null
         }
         clearInlineHandoffResume(playbackKey)
@@ -3665,24 +3670,6 @@ private fun cancelFeedListScrollOnTap(
         coordinator.interruptIfScrolling()
     }
     return true
-}
-
-@Composable
-private fun NavTransitionTouchShield(
-    coordinator: NavTransitionCoordinator,
-    modifier: Modifier = Modifier,
-) {
-    if (!coordinator.isTransitioning) return
-    Box(
-        modifier
-            .fillMaxSize()
-            .pointerInput(coordinator.isTransitioning) {
-                awaitEachGesture {
-                    awaitFirstDown(requireUnconsumed = false).consume()
-                    coordinator.skipAllTransitions()
-                }
-            },
-    )
 }
 
 private class SearchBarOverlayController {
@@ -6190,6 +6177,7 @@ fun WeiboApp() {
             val previousItems = items
             isLoading = true
             feedLoadingMore = false
+            try {
             hasLoginCookie = session.hasLoginCookie()
             if (retainPreviousHead && previousHead != null) {
                 val index = previousItems.indexOfFirst { it.id == previousHead.id }
@@ -6198,8 +6186,8 @@ fun WeiboApp() {
             if (!retainPreviousHead && feedListState.layoutInfo.totalItemsCount > 0) {
                 feedListState.animateScrollToTopSmooth()
             }
-            try {
                 runCatchingPreservingCancellation {
+                    withTimeoutOrNull(25_000L) {
                     if (requestedGroupId != null || requestedKind == TimelineKind.Following || requestedKind == TimelineKind.FriendsCircle) {
                         val raw = requestedGroupId?.let { session.loadTimelineGroupRaw(it) }
                             ?: session.loadTimelineRaw(requestedKind)
@@ -6210,6 +6198,7 @@ fun WeiboApp() {
                     } else {
                         session.loadTimeline(requestedKind)
                     }
+                    } ?: error("刷新超时，请检查网络后重试")
                 }
                     .onSuccess { page ->
                         if (requestGeneration != timelineRequestGeneration || requestedKind != timelineKind || requestedGroupId != selectedTimelineGroupId) {
@@ -6233,7 +6222,7 @@ fun WeiboApp() {
                         if (retainPreviousHead && previousItems.isNotEmpty()) nextCursor = previousCursor
                         absorbDiscoveredEmoticons(page.items.collectAllEmoticons())
                         hasLoginCookie = true
-                        persistLoginSession()
+                        withTimeoutOrNull(5_000L) { persistLoginSession() }
                         if (page.items.isEmpty()) {
                             feedRefreshHint = null
                             if (requestedGroupId != null || requestedKind == TimelineKind.SpecialFollowing) {
@@ -8809,7 +8798,7 @@ fun WeiboApp() {
                                 isLongTextLoading = { it.statusId in longTextLoadingIds },
                                 onLoadLongText = ::loadLongText,
                                 onToggleLike = ::toggleStatusLike,
-                                onLikeClick = ::openLikeUsers,
+                                onLikeClick = { item, bounds -> openDetailFromSource(item, bounds, section = DetailContentSection.Likes) },
                                 onUrlEntityClick = ::openUrlEntity,
                             )
                             }
@@ -8920,7 +8909,7 @@ fun WeiboApp() {
                             isLongTextLoading = { it.statusId in longTextLoadingIds },
                             onLoadLongText = ::loadLongText,
                             onToggleLike = ::toggleStatusLike,
-                            onLikeClick = ::openLikeUsers,
+                            onLikeClick = { item, bounds -> openDetailFromSource(item, bounds, section = DetailContentSection.Likes) },
                             onUrlEntityClick = ::openUrlEntity,
                             onOpenLoginSettings = ::openAccountLoginManagement,
                             mineProfileId = mineProfile?.id,
@@ -9032,7 +9021,7 @@ fun WeiboApp() {
                                 isLongTextLoading = { it.statusId in longTextLoadingIds },
                                 onLoadLongText = ::loadLongText,
                                 onToggleLike = ::toggleStatusLike,
-                                onLikeClick = ::openLikeUsers,
+                                onLikeClick = { item, bounds -> openDetailFromSource(item, bounds, section = DetailContentSection.Likes) },
                                 onUrlEntityClick = ::openUrlEntity,
                                 onSearchUserPosts = { profile, query ->
                                     openUserPostsSearch(profile, query)
@@ -9266,7 +9255,7 @@ fun WeiboApp() {
                                 isLongTextLoading = { it.statusId in longTextLoadingIds },
                                 onLoadLongText = ::loadLongText,
                                 onToggleLike = ::toggleStatusLike,
-                                onLikeClick = ::openLikeUsers,
+                                onLikeClick = { item, bounds -> openDetailFromSource(item, bounds, section = DetailContentSection.Likes) },
                                 onUrlEntityClick = ::openUrlEntity,
                                 onOpenFollowList = { uid, screenName, avatarUrl, description, tab ->
                                     openFollowList(uid, screenName, avatarUrl, description, tab)
@@ -9729,20 +9718,28 @@ fun WeiboApp() {
             // Keep the source bar intact until the incoming profile has covered it.
             val profileEnteringFromMain = navEnterPendingKind is NavOverlayKind.VisitedProfile &&
                 navStack.lastOrNull()?.let { it.detail == null && it.visitedProfile == null } == true
+            val profileOverMain = profileLayerActive &&
+                navStack.lastOrNull()?.let { it.detail == null && it.visitedProfile == null && it.bottomBarVisible } == true
             val bottomBarNavVisible = if (selectedTab == MainTab.Messages) {
                 messagesInboxRoute
             } else {
-                !userPostsSearchLayerActive && (topicSearchForeground || profileEnteringFromMain ||
+                !userPostsSearchLayerActive && (topicSearchForeground || profileEnteringFromMain || profileOverMain ||
                     ((visitedUserId == null || profileIsExiting) && followListOverlay == null &&
                         (selectedItem == null || detailExiting || detailSwipeReturningHome)))
             }
             val bottomBarRequestedVisible = bottomBarNavVisible &&
-                (bottomBarVisible || (selectedTab == MainTab.Messages && messagesInboxRoute))
-            val bottomBarSlideProgress by animateFloatAsState(
+                (bottomBarVisible || profileOverMain || (selectedTab == MainTab.Messages && messagesInboxRoute))
+            val animatedBottomBarSlideProgress by animateFloatAsState(
                 targetValue = if (bottomBarRequestedVisible) 1f else 0f,
                 animationSpec = tween(160, easing = FastOutSlowInEasing),
                 label = "bottom-bar-visibility-slide",
             )
+            // Share the same progress with the glass sampling offset and the
+            // visible bar, exactly as the detail return does. A separate visual
+            // translation samples a different strip and snaps on handoff.
+            val bottomBarSlideProgress = if (profileOverMain) {
+                (1f + navTransitionCoordinator.standardPageUnderlayOffsetFraction / 0.25f).coerceIn(0f, 1f)
+            } else animatedBottomBarSlideProgress
             var bottomBarHeightPx by remember { mutableIntStateOf(0) }
             val homeFeedBarBackdrop = remember(homeContentBackdrop) {
                 homeContentBackdrop.anchoredVertically {
@@ -9998,7 +9995,7 @@ fun WeiboApp() {
                 // at return starts with an empty capture and flashes transparent before
                 // its first frame samples the restored home page.
                 visible = bottomBarRequestedVisible || detailLayerActive,
-                enter = slideInVertically(tween(160)) { it },
+                enter = if (profileOverMain) EnterTransition.None else slideInVertically(tween(160)) { it },
                 exit = if (profileLayerActive) ExitTransition.None else slideOutVertically(tween(160)) { it },
                 modifier = Modifier
                     .align(Alignment.BottomStart)
@@ -10012,9 +10009,6 @@ fun WeiboApp() {
                             searchFieldSlideOffset()
                         } else {
                             size.height * (1f - bottomBarSlideProgress)
-                        }
-                        if (profileLayerActive && navStack.lastOrNull()?.let { it.detail == null && it.visitedProfile == null } == true) {
-                            translationY += size.height * (1f - profileEnterOffset.value)
                         }
                     }
                     .zIndex(91f),
@@ -10526,10 +10520,6 @@ fun WeiboApp() {
                     glassAmount = bottomBarGlassAmount,
                     lightTheme = !darkTheme,
                     modifier = Modifier.fillMaxSize().zIndex(592f),
-            )
-            if (navExitPendingKind !is NavOverlayKind.VisitedProfile) NavTransitionTouchShield(
-                coordinator = navTransitionCoordinator,
-                modifier = Modifier.zIndex(595f),
             )
             Box(
                 modifier = Modifier
@@ -13197,12 +13187,18 @@ private fun FeedImageThumbnailContent(
     val feedCacheCandidates = remember(image, thumbnailQuality) {
         feedImageCacheCandidates(image, thumbnailQuality)
     }
-    val displayUrl = remember(image, thumbnailQuality) { thumbnailQuality.displayUrl(image) }
+    val longThumbnail = (image.height ?: 0) > (image.width ?: Int.MAX_VALUE).toLong() * 3L
+    val displayUrl = remember(image, thumbnailQuality) {
+        if ((image.height ?: 0) > (image.width ?: Int.MAX_VALUE).toLong() * 3L) image.largeUrl
+        else thumbnailQuality.displayUrl(image)
+    }
     val fallbackUrls = remember(image, thumbnailQuality, previewUrl, displayUrl) {
         ImageUrlResolver.feedDisplayCandidates(image, thumbnailQuality)
             .filterNot { it == (previewUrl ?: displayUrl) }
     }
-    val decodeDim = maxDecodeDimOverride ?: thumbnailQuality.maxDecodeDim
+    val decodeDim = maxDecodeDimOverride ?: if (longThumbnail) {
+        (thumbnailQuality.maxDecodeDim * 4).coerceAtMost(8192)
+    } else thumbnailQuality.maxDecodeDim
 
     if (maxDecodeDimOverride != null) {
         AlbumGridRemoteImage(
@@ -13219,6 +13215,7 @@ private fun FeedImageThumbnailContent(
             fallbackUrls = fallbackUrls,
             cacheLookupUrls = feedCacheCandidates,
             maxDecodeDim = decodeDim,
+            imageAlignment = if (longThumbnail) Alignment.TopCenter else Alignment.Center,
             modifier = modifier,
             contentScale = contentScale,
             animated = image.isGif,
@@ -16093,7 +16090,7 @@ internal fun ZoomableFullscreenImage(
                                     ?: layoutFor(1f).fitHeightPx).toDp()
                             },
                         ),
-                        alignment = openingLongImageProgress?.let { BiasAlignment(0f, -it) } ?: Alignment.Center,
+                        alignment = if (openingLongImageProgress != null) Alignment.TopCenter else Alignment.Center,
                         contentScale = if (loadedBitmap === fullscreenBitmap && openingLongImageProgress == null) {
                             ContentScale.Fit
                         } else ContentScale.Crop,
@@ -16450,10 +16447,10 @@ private fun InlineVideoPlayer(
             videoCoordinator.matchesPlaybackKey(it, playbackKey)
         } != true
     var measuredVideoWidth by remember(media.streamUrl) {
-        mutableIntStateOf(media.coverWidth ?: 0)
+        mutableIntStateOf(videoCoordinator.inlineVideoDimensions[media.streamUrl]?.first ?: media.coverWidth ?: 0)
     }
     var measuredVideoHeight by remember(media.streamUrl) {
-        mutableIntStateOf(media.coverHeight ?: 0)
+        mutableIntStateOf(videoCoordinator.inlineVideoDimensions[media.streamUrl]?.second ?: media.coverHeight ?: 0)
     }
     val cardLayout = remember(
         media.streamUrl,
@@ -16659,7 +16656,9 @@ private fun InlineVideoPlayer(
         }
     }
 
+    val inlineNavigationTransition = LocalNavTransitionCoordinator.current
     LaunchedEffect(
+        inlineNavigationTransition.isTransitioning,
         autoFloatingOnScrollAway,
         isDetailInlinePlayback,
         inlinePlaying,
@@ -16671,7 +16670,7 @@ private fun InlineVideoPlayer(
         detailVideoViewport.headerBottomPx,
         detailVideoViewport.viewportBottomPx,
     ) {
-        if (!autoFloatingOnScrollAway || !isDetailInlinePlayback) return@LaunchedEffect
+        if (!autoFloatingOnScrollAway || !isDetailInlinePlayback || inlineNavigationTransition.isTransitioning) return@LaunchedEffect
         val bounds = videoBoundsInWindow ?: return@LaunchedEffect
         val threshold = detailVideoViewport.headerBottomPx
         if (threshold <= 0f) return@LaunchedEffect
@@ -16916,6 +16915,7 @@ private fun InlineVideoPlayer(
                     if (!gridCell && width > 0 && height > 0) {
                         measuredVideoWidth = width
                         measuredVideoHeight = height
+                        videoCoordinator.inlineVideoDimensions[media.streamUrl] = width to height
                     }
                 },
                 onFullscreen = {
@@ -17284,6 +17284,7 @@ private fun WeiboVideoSurface(
     }
 
     LaunchedEffect(
+        controlsVisible,
         isPlaying,
         isBuffering,
         playbackError,
@@ -23291,13 +23292,16 @@ private fun SearchScreen(
     fun submitQuery(raw: String, modeOverride: SearchMode? = null) {
         val normalized = normalizeTopic(raw)
         if (normalized.isBlank()) return
-        val openResults = {
-        searchHistory = searchHistoryStore.touch(normalized)
+        val openResults: () -> Unit = {
         searchDraft = TextFieldValue(normalized, TextRange(normalized.length))
         searchBarOverlay.queryInput = searchDraft
         resetSearchResults(clearActiveQuery = false)
         activeSearchMode = modeOverride ?: searchMode
         activeQuery = normalized
+        scope.launch {
+            delay(NavTransitionDurationMs.toLong())
+            searchHistory = searchHistoryStore.touch(normalized)
+        }
         }
         if (activeQuery == null) onCaptureResultsBackground(openResults) else openResults()
     }
@@ -23613,10 +23617,13 @@ private fun SearchScreen(
             submitQuery(query, modeOverride = mode)
         }
         searchBarOverlay.onSuggestionUserClick = { user ->
-            searchHistory = searchHistoryStore.touchUser(user)
             focusManager.clearFocus(force = true)
             keyboardController?.hide()
             onUserClick(user.id)
+            scope.launch {
+                delay(NavTransitionDurationMs.toLong())
+                searchHistory = searchHistoryStore.touchUser(user)
+            }
         }
         searchBarOverlay.bottomPadding = searchFieldBottom
     }
@@ -23730,10 +23737,13 @@ private fun SearchScreen(
                                     onDeleteHistoryQueryChange = { deleteHistoryQuery = it },
                                     onHistoryClick = { entry ->
                                         if (entry.userId != null) {
-                                            searchHistory = searchHistoryStore.touchEntry(entry)
                                             focusManager.clearFocus(force = true)
                                             keyboardController?.hide()
                                             onUserClick(entry.userId)
+                                            scope.launch {
+                                                delay(NavTransitionDurationMs.toLong())
+                                                searchHistory = searchHistoryStore.touchEntry(entry)
+                                            }
                                         } else submitQuery(entry.query)
                                     },
                                     onHistoryDelete = { query ->
@@ -23840,7 +23850,7 @@ private fun SearchScreen(
                                 // the neighboring results. The detail entry point resolves the
                                 // latest item independently.
                                 var cardBounds by remember(item.id) { mutableStateOf<Rect?>(null) }
-                                CompositionLocalProvider(LocalHiddenFeedCardId provides remember { { hiddenSourceCardId } }) {
+                                CompositionLocalProvider(LocalHiddenFeedCardId provides remember(hiddenSourceCardId) { { hiddenSourceCardId } }) {
                                 FeedCard(
                                     item = item,
                                     onClick = { onItemClick(item, cardBounds) },
@@ -24933,6 +24943,8 @@ private fun MineScreen(
                                                 title = "\u672A\u767B\u5F55",
                                                 body = "\u8BF7\u5728\u5C01\u9762\u53F3\u4E0A\u89D2\u8BBE\u7F6E\u4E2D\u767B\u5F55\u5FAE\u535A\u3002",
                                             )
+                                        } else {
+                                            EmptyState(title = "暂无微博", body = null)
                                         }
                                     }
                                 } else {
@@ -29141,6 +29153,7 @@ private fun ArticleReaderOverlay(
                 setDimAmount(0f)
                 clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
                 addFlags(WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED)
+                attributes = attributes.apply { windowAnimations = R.style.WebPageWindowAnimation }
                 activityWindow?.attributes?.let { parent ->
                     attributes = attributes.apply {
                         preferredDisplayModeId = parent.preferredDisplayModeId
@@ -29189,7 +29202,7 @@ private fun ArticleReaderWindowContent(
                 ) {
                     Column(
                         modifier = Modifier
-                            .fillMaxWidth()
+                            .weight(1f)
                             .padding(horizontal = 8.dp),
                     ) {
                         Text(
@@ -29208,19 +29221,15 @@ private fun ArticleReaderWindowContent(
                             )
                         }
                     }
+                    IconButton(onClick = {
+                        runCatching { linkContext.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(fallbackUrl ?: state.entity.url))) }
+                            .onFailure { webFailure = "没有可以打开此链接的应用" }
+                    }) {
+                        Icon(painterResource(R.drawable.ic_safari), "在浏览器中打开", Modifier.size(25.dp), tint = MaterialTheme.colorScheme.primary)
+                    }
                 }
             }
             HorizontalDivider()
-            if (fallbackUrl != null) {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    TextButton(onClick = {
-                        runCatching { linkContext.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(fallbackUrl))) }
-                            .onFailure { webFailure = "没有可以打开此链接的应用" }
-                    }) { Text("在浏览器中打开") }
-                    if (webLoading) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
-                    webFailure?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
-                }
-            }
             Box(Modifier.fillMaxSize()) {
                 when {
                     state.loading -> {
@@ -29584,6 +29593,7 @@ private fun RemoteImage(
     url: String?,
     modifier: Modifier = Modifier,
     contentScale: ContentScale = ContentScale.Crop,
+    imageAlignment: Alignment = Alignment.Center,
     animated: Boolean = false,
     fallbackUrls: List<String> = emptyList(),
     cacheLookupUrls: List<String> = emptyList(),
@@ -29685,6 +29695,7 @@ private fun RemoteImage(
                 contentDescription = null,
                 modifier = Modifier.fillMaxSize(),
                 contentScale = contentScale,
+                alignment = imageAlignment,
             )
         } else if (failed) {
             Text(

@@ -1,0 +1,6 @@
+<resources>
+    <style name="WebPageWindowAnimation">
+        <item name="android:windowEnterAnimation">@anim/web_page_enter</item>
+        <item name="android:windowExitAnimation">@anim/web_page_exit</item>
+    </style>
+</resources>

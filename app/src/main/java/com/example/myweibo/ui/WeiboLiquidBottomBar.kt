@@ -115,7 +115,7 @@ internal fun WeiboLiquidBottomBar(
                             modifier = Modifier
                                 .size(36.dp)
                                 .graphicsLayer {
-                                    val iconScale = 1f + 0.2f * pressProgress * coverage
+                                    val iconScale = 1f
                                     transformOrigin = TransformOrigin.Center
                                     scaleX = iconScale
                                     scaleY = iconScale
