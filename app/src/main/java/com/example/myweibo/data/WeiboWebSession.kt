@@ -829,9 +829,20 @@ class WeiboWebSession(context: Context) {
     suspend fun repostStatus(item: FeedItem, text: String, alsoComment: Boolean, picId: String? = null) {
         val id = item.id.ifBlank { item.statusId }
         require(id.isNotBlank()) { "无效的微博 ID" }
+        val comment = if (item.retweetedStatus != null) {
+            // Weibo flattens nested reposts to the original status. Carry the
+            // selected reposter's words explicitly so that layer is not lost.
+            buildString {
+                append(text.trim())
+                append("//@")
+                append(item.authorName)
+                append(":")
+                append(item.text.trim())
+            }
+        } else text.trim().ifBlank { "转发微博" }
         val raw = postForm(
             path = "/ajax/statuses/repost",
-            params = linkedMapOf("id" to id, "comment" to text.trim().ifBlank { "转发微博" },
+            params = linkedMapOf("id" to id, "comment" to comment,
                 "is_comment" to if (alsoComment) "1" else "0", "pic_id" to picId.orEmpty()),
             referer = "https://weibo.com/detail/${item.statusId.ifBlank { id }}",
         )

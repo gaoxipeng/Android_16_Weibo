@@ -1309,10 +1309,18 @@ private fun <T> NavAnimatedOverlay(
     var swipeCardReturn by remember(gestureIdentity) { mutableFloatStateOf(0f) }
     val isSwiping by remember(gestureIdentity) { derivedStateOf { swipeOffset > 0f || swipeSettling } }
     val isReturningCard by remember(gestureIdentity) { derivedStateOf { swipeCardReturn > 0f } }
+    var overlayWidth by remember { mutableIntStateOf(1) }
+    val cardReturnFade by remember(gestureIdentity, navKind, sourceBounds, commitCardReturn) {
+        derivedStateOf {
+            if (navKind is NavOverlayKind.Detail && sourceBounds != null &&
+                isReturningCard) {
+                swipeCardReturn.coerceIn(0f, 1f)
+            } else 0f
+        }
+    }
     val sourceHandoffBitmap = remember(sourceReturnImage) {
         sourceReturnImage?.takeUnless { it.isRecycled }?.asImageBitmap()
     }
-    var overlayWidth by remember { mutableIntStateOf(1) }
     var overlayOrigin by remember { mutableStateOf(Offset.Zero) }
     val returnCardLayout = remember(animationKey) { mutableStateOf<Rect?>(null) }
     var displayed by remember { mutableStateOf<T?>(null) }
@@ -1823,8 +1831,13 @@ private fun <T> NavAnimatedOverlay(
                 clip = false
             }
         }.drawWithContent {
+            drawContext.canvas.saveLayer(
+                Rect(Offset.Zero, size),
+                androidx.compose.ui.graphics.Paint().apply { alpha = 1f - cardReturnFade },
+            )
             drawContent()
-            val sourceLayoutHandoff = sourceLayoutHandoff()
+            drawContext.canvas.restore()
+            val sourceLayoutHandoff = cardReturnFade
             if (sourceLayoutHandoff > 0f && returnSnapshot != null && sourceBounds != null) {
                 // Never clear the rest of the detail card to white. The source
                 // occupies only its own bounds while the viewport crop contracts.
@@ -1840,7 +1853,7 @@ private fun <T> NavAnimatedOverlay(
         CompositionLocalProvider(
             LocalHorizontalSwipeExclusionRegistry provides horizontalSwipeExclusions,
             LocalDetailReturnCardLayout provides returnCardLayout,
-            LocalDetailExitStarted provides (pendingExitKind is NavOverlayKind.Detail || isSwiping || commitCardReturn),
+            LocalDetailExitStarted provides (pendingExitKind is NavOverlayKind.Detail || isReturningCard || commitCardReturn),
             LocalDetailPageReveal provides entryReveal,
             LocalDeferDetailUrlLinks provides preparePageEnter,
             LocalDetailCardMotion provides sourceBounds?.takeUnless { returningPage }?.let {
@@ -1898,6 +1911,7 @@ private fun <T> NavAnimatedOverlay(
         Canvas(Modifier.matchParentSize()) {
             drawImage(
                 sourceHandoffBitmap,
+                alpha = 1f,
                 topLeft = Offset(
                     sourceBounds.left.coerceAtLeast(0f) - overlayOrigin.x,
                     sourceBounds.top.coerceAtLeast(0f) - overlayOrigin.y,
@@ -9728,6 +9742,7 @@ fun WeiboApp() {
                         (selectedItem == null || detailExiting || detailSwipeReturningHome)))
             }
             val bottomBarRequestedVisible = bottomBarNavVisible &&
+                (!detailLayerActive || detailExiting || detailSwipeReturningHome) &&
                 (bottomBarVisible || profileOverMain || (selectedTab == MainTab.Messages && messagesInboxRoute))
             val animatedBottomBarSlideProgress by animateFloatAsState(
                 targetValue = if (bottomBarRequestedVisible) 1f else 0f,
@@ -9737,9 +9752,9 @@ fun WeiboApp() {
             // Share the same progress with the glass sampling offset and the
             // visible bar, exactly as the detail return does. A separate visual
             // translation samples a different strip and snaps on handoff.
-            val bottomBarSlideProgress = if (profileOverMain) {
+            val bottomBarSlideProgress by rememberUpdatedState(if (profileOverMain) {
                 (1f + navTransitionCoordinator.standardPageUnderlayOffsetFraction / 0.25f).coerceIn(0f, 1f)
-            } else animatedBottomBarSlideProgress
+            } else animatedBottomBarSlideProgress)
             var bottomBarHeightPx by remember { mutableIntStateOf(0) }
             val homeFeedBarBackdrop = remember(homeContentBackdrop) {
                 homeContentBackdrop.anchoredVertically {
@@ -11034,7 +11049,7 @@ private fun EmoticonText(
         FoldLongPostText(
             text = AnnotatedString(text),
             contentKey = contentKey,
-            enabled = foldLongPost && !LocalDetailInlineVideoPlayback.current,
+            enabled = foldLongPost && (!LocalDetailInlineVideoPlayback.current || LocalDetailExitStarted.current),
             style = style,
         ) { displayed ->
             Text(
@@ -11239,7 +11254,7 @@ withEmoticons + (UrlLinkIconInlineContentKey to urlLinkIconInlineContent(style.f
     FoldLongPostText(
         text = annotatedString,
         contentKey = contentKey + leadingAuthorName.orEmpty(),
-        enabled = foldLongPost && !LocalDetailInlineVideoPlayback.current,
+        enabled = foldLongPost && (!LocalDetailInlineVideoPlayback.current || LocalDetailExitStarted.current),
         style = style,
         inlineContent = inlineContent,
     ) { displayed ->
@@ -15239,7 +15254,12 @@ private fun FullscreenImageViewer(
                     resolvedForViewer = true,
                     imageTransitionRunning = activeMorph,
                     transitionPreviewBitmap = initialTransitionBitmap.takeIf { page == initialIndex },
-                    openingLongImageProgress = transition.takeIf { activeMorph && openingLongImage },
+                    // Closing starts from the measured, zoomed/panned image bounds.
+                    // Keep the same top-aligned crop as the thumbnail throughout
+                    // the morph instead of switching to a centered Fit image.
+                    openingLongImageProgress = transition.takeIf {
+                        activeMorph && (openingLongImage || transitionClosing && imageAspect < 0.5f)
+                    },
                     transitionPreviewSize = if (activeMorph) androidx.compose.ui.geometry.Size(
                         morphWidth / uniformScale.coerceAtLeast(0.01f),
                         morphHeight / uniformScale.coerceAtLeast(0.01f),
@@ -16656,9 +16676,11 @@ private fun InlineVideoPlayer(
         }
     }
 
-    val inlineNavigationTransition = LocalNavTransitionCoordinator.current
+    val inlinePageReveal = LocalDetailPageReveal.current
+    val inlinePageExiting = LocalDetailExitStarted.current
     LaunchedEffect(
-        inlineNavigationTransition.isTransitioning,
+        inlinePageReveal(),
+        inlinePageExiting,
         autoFloatingOnScrollAway,
         isDetailInlinePlayback,
         inlinePlaying,
@@ -16670,7 +16692,7 @@ private fun InlineVideoPlayer(
         detailVideoViewport.headerBottomPx,
         detailVideoViewport.viewportBottomPx,
     ) {
-        if (!autoFloatingOnScrollAway || !isDetailInlinePlayback || inlineNavigationTransition.isTransitioning) return@LaunchedEffect
+        if (!autoFloatingOnScrollAway || !isDetailInlinePlayback || inlinePageExiting || inlinePageReveal() < 0.999f) return@LaunchedEffect
         val bounds = videoBoundsInWindow ?: return@LaunchedEffect
         val threshold = detailVideoViewport.headerBottomPx
         if (threshold <= 0f) return@LaunchedEffect
