@@ -15689,11 +15689,9 @@ internal fun ZoomableFullscreenImage(
         fun clampPan(x: Float, y: Float, layout: FitImageLayout): Pair<Float, Float> =
             x.coerceIn(-layout.maxPanX, layout.maxPanX) to y.coerceIn(-layout.maxPanY, layout.maxPanY)
 
-        fun updatePagerScrollBlock(currentScale: Float, currentOffsetX: Float) {
-            val layout = layoutFor(currentScale)
-            val atHorizontalEdge = layout.maxPanX <= 1f ||
-                abs(currentOffsetX) >= layout.maxPanX - 4f
-            onBlockPagerScroll(currentScale > 1.01f && layout.maxPanX > 1f && !atHorizontalEdge)
+        fun updatePagerScrollBlock(currentScale: Float) {
+            // Zoomed paging is handled below; the pager must not take over mid-pan.
+            onBlockPagerScroll(currentScale > 1.01f)
         }
 
         fun isInsideDisplayedImage(point: Offset): Boolean {
@@ -15769,6 +15767,11 @@ internal fun ZoomableFullscreenImage(
                         var gestureScale = latestScaleState.value
                         var gesturePanOffsetX = latestPanOffsetXState.value
                         var gesturePanOffsetY = latestPanOffsetYState.value
+                        val startLayout = layoutFor(gestureScale)
+                        var mayPageNext = startLayout.maxPanX <= 1f ||
+                            gesturePanOffsetX <= -startLayout.maxPanX + 4f
+                        var mayPagePrevious = startLayout.maxPanX <= 1f ||
+                            gesturePanOffsetX >= startLayout.maxPanX - 4f
                         var lastDistance = 0f
                         while (true) {
                             val event = awaitPointerEvent()
@@ -15776,6 +15779,8 @@ internal fun ZoomableFullscreenImage(
                             if (pressed.isEmpty()) break
 
                             if (pressed.size >= 2) {
+                                mayPageNext = false
+                                mayPagePrevious = false
                                 if (!pinching) {
                                     pinching = true
                                     postPinchPanOrigin = null
@@ -15803,7 +15808,7 @@ internal fun ZoomableFullscreenImage(
                                     panOffsetY = gesturePanOffsetY
                                     scale = newScale
                                     gestureScale = newScale
-                                    updatePagerScrollBlock(newScale, gesturePanOffsetX)
+                                    updatePagerScrollBlock(newScale)
                                 }
                                 lastDistance = distance
                                 event.changes.forEach { it.consume() }
@@ -15854,7 +15859,7 @@ internal fun ZoomableFullscreenImage(
                                             abs(totalDrag.y) > abs(totalDrag.x) * 1.35f
                                         ))
 
-                                updatePagerScrollBlock(gestureScale, gesturePanOffsetX)
+                                updatePagerScrollBlock(gestureScale)
 
                                 if (gestureScale <= 1.01f && lockedAxis == FullscreenDragAxis.Horizontal) {
                                     dismissTranslationY = 0f
@@ -15869,8 +15874,8 @@ internal fun ZoomableFullscreenImage(
                                 ) {
                                     val atLeftEdge = layout.maxPanX <= 1f || gesturePanOffsetX <= -layout.maxPanX + 4f
                                     val atRightEdge = layout.maxPanX <= 1f || gesturePanOffsetX >= layout.maxPanX - 4f
-                                    val swipeToNext = atLeftEdge && delta.x < 0
-                                    val swipeToPrev = atRightEdge && delta.x > 0
+                                    val swipeToNext = mayPageNext && atLeftEdge && delta.x < 0
+                                    val swipeToPrev = mayPagePrevious && atRightEdge && delta.x > 0
                                     if (swipeToNext || swipeToPrev) {
                                         horizontalPageDragAccum += delta.x
                                         if (horizontalPageDragAccum < -pageSwitchThresholdPx) {
@@ -15906,6 +15911,10 @@ internal fun ZoomableFullscreenImage(
                                         panningZoomed = true
                                     }
                                     if (panningZoomed) {
+                                        // Once this touch moves the image, reaching an edge
+                                        // cannot turn it into a page swipe until the next touch.
+                                        mayPageNext = false
+                                        mayPagePrevious = false
                                         velocityTracker.addPosition(change.uptimeMillis, change.position)
                                         val (cx, cy) = clampPan(
                                             gesturePanOffsetX + delta.x,
@@ -15916,7 +15925,7 @@ internal fun ZoomableFullscreenImage(
                                         gesturePanOffsetY = cy
                                         panOffsetX = gesturePanOffsetX
                                         panOffsetY = gesturePanOffsetY
-                                        updatePagerScrollBlock(gestureScale, gesturePanOffsetX)
+                                        updatePagerScrollBlock(gestureScale)
                                         change.consume()
                                     }
                                 } else {
@@ -15971,7 +15980,7 @@ internal fun ZoomableFullscreenImage(
                         gestureScale = latestScaleState.value
                         gesturePanOffsetX = latestPanOffsetXState.value
                         gesturePanOffsetY = latestPanOffsetYState.value
-                        updatePagerScrollBlock(gestureScale, gesturePanOffsetX)
+                        updatePagerScrollBlock(gestureScale)
                         if (panningZoomed && gestureScale > 1.01f) {
                             val velocity = velocityTracker.calculateVelocity()
                             val layout = layoutFor(gestureScale)
@@ -16002,7 +16011,7 @@ internal fun ZoomableFullscreenImage(
                                         ) { panOffsetY = it }
                                     }
                                 }
-                                updatePagerScrollBlock(gestureScale, latestPanOffsetXState.value)
+                                updatePagerScrollBlock(gestureScale)
                             }
                         }
                     }
@@ -16016,7 +16025,7 @@ internal fun ZoomableFullscreenImage(
                                 dismissFromCurrentBounds()
                             }
                         },
-                        onDoubleTap = {
+                        onDoubleTap = { tapPosition ->
                             actionMenuVisible = false
                             panInertiaJob?.cancel()
                             zoomAnimationJob?.cancel()
@@ -16036,12 +16045,26 @@ internal fun ZoomableFullscreenImage(
                                 panOffsetX = 0f
                                 panOffsetY = 0f
                             } else {
+                                val startPanX = latestPanOffsetXState.value
+                                val startPanY = latestPanOffsetYState.value
+                                val focusX = tapPosition.x - containerWidthPx / 2f
+                                val focusY = tapPosition.y - containerHeightPx / 2f
                                 zoomAnimationJob = scope.launch {
                                     animate(
                                         initialValue = currentScale,
                                         targetValue = fillScreenScale,
                                         animationSpec = tween(180),
-                                    ) { value, _ -> scale = value }
+                                    ) { value, _ ->
+                                        val ratio = value / currentScale
+                                        val (x, y) = clampPan(
+                                            focusX - (focusX - startPanX) * ratio,
+                                            focusY - (focusY - startPanY) * ratio,
+                                            layoutFor(value),
+                                        )
+                                        scale = value
+                                        panOffsetX = x
+                                        panOffsetY = y
+                                    }
                                     zoomAnimationJob = null
                                 }
                             }
