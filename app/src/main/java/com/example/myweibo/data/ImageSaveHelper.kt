@@ -614,6 +614,12 @@ object ImageSaveHelper {
         maxDurationMs: Long = PER_IMAGE_DOWNLOAD_MAX_DURATION_MS,
         onProgress: ((downloaded: Long, total: Long) -> Unit)? = null,
     ): ByteArray {
+        DynamicCoverImage.compose(url) { layer ->
+            downloadBytes(layer, maxBytes, includeWeiboCookie, maxDurationMs)
+        }?.let { bytes ->
+            check(bytes.size <= maxBytes) { "文件体积过大" }
+            return bytes
+        }
         var lastError: Exception? = null
         repeat(2) { attempt ->
             try {

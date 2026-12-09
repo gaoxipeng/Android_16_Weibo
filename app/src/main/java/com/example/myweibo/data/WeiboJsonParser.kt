@@ -1460,10 +1460,13 @@ object WeiboJsonParser {
         // )
         val isLongText = false
         val inlineImageLinks = parseInlineImageLinks(status, displayText)
+        val dynamicCover = if (!mediaBelongsToRetweeted && resolvedMedias.isEmpty()) {
+            parseDynamicCover(status)
+        } else null
         val images = if (mediaBelongsToRetweeted) {
             emptyList()
         } else {
-            parseImages(status, inlineImageLinks.keys).map {
+            parseImages(status, inlineImageLinks.keys).ifEmpty { listOfNotNull(dynamicCover) }.map {
                 it.copy(createdAt = it.createdAt ?: status.optNullableString("created_at"))
             }
         }
@@ -1672,6 +1675,33 @@ object WeiboJsonParser {
             optNullableString("mid") != null ||
             optNullableString("id") != null ||
             optJSONObject("retweeted_status") != null
+
+    private fun parseDynamicCover(status: JSONObject): FeedImage? {
+        val page = status.optJSONObject("page_info") ?: return null
+        val card = page.optJSONObject("card_info") ?: return null
+        val picture = card.optJSONObject("page_info")?.optJSONObject("pic_info")
+        // These cards use a composed page_pic. card_info.pic_url may contain
+        // only the avatar overlay, and its nested stream is a background effect.
+        if (card.optString("card_type") != "107" && picture == null) return null
+        if (page.optString("object_type") in setOf("video", "live", "audio")) return null
+        val size = picture?.optJSONObject("pic_big") ?: picture?.optJSONObject("pic_middle")
+        fun remote(value: String?): String? = value?.let(::normalizeUrl)
+            ?.takeIf { it.startsWith("https://") || it.startsWith("http://") }
+        val url = remote(page.optNullableString("page_pic")) ?: run {
+            val background = remote(size?.optNullableString("url")) ?: return null
+            val foreground = remote(card.optNullableString("pic_url")) ?: return null
+            DynamicCoverImage.request(background, foreground)
+        }
+        return FeedImage(
+            id = "dynamic-cover:${page.optNullableString("page_id") ?: status.optString("id")}",
+            thumbnailUrl = url,
+            largeUrl = url,
+            width = size?.optInt("width")?.takeIf { it > 0 },
+            height = size?.optInt("height")?.takeIf { it > 0 },
+            type = "dynamic-cover",
+            statusId = status.optNullableString("idstr") ?: status.optNullableString("id"),
+        )
+    }
 
     private fun parseImages(
         status: JSONObject,

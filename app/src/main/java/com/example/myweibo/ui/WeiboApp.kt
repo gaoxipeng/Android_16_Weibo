@@ -1261,6 +1261,7 @@ private fun <T> NavAnimatedOverlay(
     visible: Boolean? = null,
     stackAnimated: Boolean = true,
     immediateEnter: Boolean = false,
+    syncMainProfileBar: Boolean = false,
     preparePageEnter: Boolean = false,
     quickPageSwipeReturn: Boolean = false,
     navKind: NavOverlayKind? = null,
@@ -1290,6 +1291,10 @@ private fun <T> NavAnimatedOverlay(
     content: @Composable (T) -> Unit,
 ) {
     val navTransitions = LocalNavTransitionCoordinator.current
+    fun setPageUnderlayOffset(value: Float) {
+        navTransitions.setStandardPageUnderlayOffset(value)
+        if (syncMainProfileBar) navTransitions.mainProfileUnderlayFraction = value
+    }
     val pageBack = onSwipeBack ?: LocalPageSwipeBack.current
     val latestPageBack by rememberUpdatedState(pageBack)
     val latestClearPendingEnter by rememberUpdatedState(onClearPendingEnter)
@@ -1305,7 +1310,9 @@ private fun <T> NavAnimatedOverlay(
     var swipeCommitted by remember(gestureIdentity) { mutableStateOf(false) }
     // Keep the completed profile hidden even if clearing its navigation state
     // changes the animation key before AnimatedVisibility disposes its content.
-    var profileSwipeHidden by remember { mutableStateOf(false) }
+    var hiddenProfileSwipeIdentity by remember { mutableStateOf<Any?>(null) }
+    val profileSwipeHidden = hiddenProfileSwipeIdentity != null &&
+        (target == null || hiddenProfileSwipeIdentity == gestureIdentity)
     var swipeCardReturn by remember(gestureIdentity) { mutableFloatStateOf(0f) }
     val isSwiping by remember(gestureIdentity) { derivedStateOf { swipeOffset > 0f || swipeSettling } }
     val isReturningCard by remember(gestureIdentity) { derivedStateOf { swipeCardReturn > 0f } }
@@ -1332,7 +1339,7 @@ private fun <T> NavAnimatedOverlay(
     }
     val overlayVisible = visible ?: (target != null)
     LaunchedEffect(target, overlayVisible, animationKey) {
-        if (target != null && overlayVisible) profileSwipeHidden = false
+        if (target != null && overlayVisible) hiddenProfileSwipeIdentity = null
     }
     // 栈内仍挂载（target != null）但被上层盖住时，保持组合树不销毁，避免 LazyList 滚动位置丢失。
     val avVisible = target != null || overlayVisible
@@ -1394,12 +1401,12 @@ private fun <T> NavAnimatedOverlay(
             animationSpec = tween(NavTransitionDurationMs, easing = NavPageMotionEasing),
         ) { offset, _ ->
             swipeOffset = offset
-            navTransitions.setStandardPageUnderlayOffset(
+            setPageUnderlayOffset(
                 -0.25f * (1f - offset / overlayWidth).coerceIn(0f, 1f),
             )
         }
         swipeCommitted = true
-        if (navKind is NavOverlayKind.VisitedProfile) profileSwipeHidden = true
+        if (navKind is NavOverlayKind.VisitedProfile) hiddenProfileSwipeIdentity = gestureIdentity
         latestPageBack?.invoke()
     }
     LaunchedEffect(commitPageReturn, transitionIdentity) {
@@ -1447,12 +1454,12 @@ private fun <T> NavAnimatedOverlay(
                 change.consume()
                 swipeOffset = displacement.x.coerceIn(0f, overlayWidth.toFloat())
                 if (navKind is NavOverlayKind.VisitedProfile || navKind is NavOverlayKind.FollowList) {
-                    navTransitions.setStandardPageUnderlayOffset(
+                    setPageUnderlayOffset(
                         -0.25f * (1f - swipeOffset / overlayWidth).coerceIn(0f, 1f),
                     )
                 }
                 if (navKind is NavOverlayKind.Detail && sourceBounds == null) {
-                    navTransitions.setStandardPageUnderlayOffset(
+                    setPageUnderlayOffset(
                         -0.25f * (1f - swipeOffset / overlayWidth).coerceIn(0f, 1f),
                     )
                 }
@@ -1476,7 +1483,7 @@ private fun <T> NavAnimatedOverlay(
                             swipeOffset = startOffset * (1f - value)
                             if (navKind is NavOverlayKind.Detail && sourceBounds == null ||
                                 (navKind is NavOverlayKind.VisitedProfile || navKind is NavOverlayKind.FollowList)) {
-                                navTransitions.setStandardPageUnderlayOffset(
+                                setPageUnderlayOffset(
                                     -0.25f * (1f - swipeOffset / overlayWidth).coerceIn(0f, 1f),
                                 )
                             }
@@ -1489,14 +1496,14 @@ private fun <T> NavAnimatedOverlay(
                         swipeOffset = value
                         if (navKind is NavOverlayKind.Detail && sourceBounds == null ||
                             (navKind is NavOverlayKind.VisitedProfile || navKind is NavOverlayKind.FollowList)) {
-                            navTransitions.setStandardPageUnderlayOffset(
+                            setPageUnderlayOffset(
                                 -0.25f * (1f - swipeOffset / overlayWidth).coerceIn(0f, 1f),
                             )
                         }
                     }
                     if (commit) {
                         swipeCommitted = true
-                        if (navKind is NavOverlayKind.VisitedProfile) profileSwipeHidden = true
+                        if (navKind is NavOverlayKind.VisitedProfile) hiddenProfileSwipeIdentity = gestureIdentity
                         latestPageBack?.invoke()
                     } else {
                         swipeSettling = false
@@ -1538,8 +1545,14 @@ private fun <T> NavAnimatedOverlay(
         !overlayVisible &&
         target == null &&
         (navKind == null || navOverlayKindsMatch(pendingExitKind, navKind))
-    val standardDetailStackMotion = stackAnimated && (navKind is NavOverlayKind.Detail || navKind is NavOverlayKind.FollowList) && sourceBounds == null &&
-        (pendingEnterKind is NavOverlayKind.Detail || pendingExitKind is NavOverlayKind.Detail || pendingEnterKind is NavOverlayKind.FollowList || pendingExitKind is NavOverlayKind.FollowList || pageStackSlide)
+    // Retained ancestors must not drive the underlay for another route's motion.
+    // In particular, a hidden follow list otherwise shifts/dims the profile
+    // during a detail-card morph, exposing older pages along its right edge.
+    val standardDetailStackMotion = stackAnimated &&
+        (navKind is NavOverlayKind.Detail || navKind is NavOverlayKind.FollowList) && sourceBounds == null &&
+        (navOverlayKindsMatch(pendingEnterKind, navKind) ||
+            navOverlayKindsMatch(pendingExitKind, navKind) ||
+            (navKind is NavOverlayKind.Detail && pageStackSlide))
     var skipAnimationToken by remember { mutableIntStateOf(0) }
     // 进入/退出动画在 identity 或 pendingExit 生命周期内锁定，避免中途 effectiveEnter/Exit 变 None 导致动画被掐断。
     val effectiveEnter = remember(transitionIdentity, skipAnimationToken, pendingEnterKind) {
@@ -1657,7 +1670,8 @@ private fun <T> NavAnimatedOverlay(
         detailExitHandoffHold || detailReturnHandoffPending)) {
     Box(modifier.graphicsLayer {
         val isRetainedPageUnderProfile = (navKind is NavOverlayKind.Detail || navKind is NavOverlayKind.FollowList) &&
-            (pendingEnterKind is NavOverlayKind.VisitedProfile || pendingExitKind is NavOverlayKind.VisitedProfile)
+            (pendingEnterKind is NavOverlayKind.VisitedProfile || pendingExitKind is NavOverlayKind.VisitedProfile) ||
+            (navKind is NavOverlayKind.VisitedProfile && pendingExitKind is NavOverlayKind.FollowList)
         if (navKind != NavOverlayKind.AlbumViewer && !isExiting && stackAnimated &&
             (!stackTop || isRetainedPageUnderProfile)) {
             translationX = size.width * navTransitions.standardPageUnderlayOffsetFraction
@@ -1665,7 +1679,8 @@ private fun <T> NavAnimatedOverlay(
     }.drawWithContent {
         drawContent()
         val underProfile = (navKind is NavOverlayKind.Detail || navKind is NavOverlayKind.FollowList) &&
-            (pendingEnterKind is NavOverlayKind.VisitedProfile || pendingExitKind is NavOverlayKind.VisitedProfile)
+            (pendingEnterKind is NavOverlayKind.VisitedProfile || pendingExitKind is NavOverlayKind.VisitedProfile) ||
+            (navKind is NavOverlayKind.VisitedProfile && pendingExitKind is NavOverlayKind.FollowList)
         if (navKind != NavOverlayKind.AlbumViewer && !isExiting && stackAnimated && (!stackTop || underProfile)) {
             val dim = (-navTransitions.standardPageUnderlayOffsetFraction / 0.25f).coerceIn(0f, 1f)
             drawRect(Color.Black.copy(alpha = 0.20f * dim))
@@ -1730,7 +1745,7 @@ private fun <T> NavAnimatedOverlay(
                 withFrameNanos { }
                 withFrameNanos { }
                 preparedEnterOffset.animateTo(0f, tween(NavTransitionDurationMs, easing = NavPageMotionEasing)) {
-                    navTransitions.setStandardPageUnderlayOffset(-0.25f * (1f - value))
+                    setPageUnderlayOffset(-0.25f * (1f - value))
                 }
                 latestClearPendingEnter()
             } finally {
@@ -1753,7 +1768,7 @@ private fun <T> NavAnimatedOverlay(
                 startProgress,
                 endProgress,
                 animationSpec = tween(NavTransitionDurationMs, easing = NavPageMotionEasing),
-            ) { value, _ -> navTransitions.setStandardPageUnderlayOffset(-0.25f * value) }
+            ) { value, _ -> setPageUnderlayOffset(-0.25f * value) }
         }
         val revealProgress by transition.animateFloat(
             transitionSpec = {
@@ -3355,6 +3370,7 @@ private val LocalWeiboCurrentUserId = staticCompositionLocalOf<String?> { null }
 private class NavTransitionCoordinator {
     var activeTransitions by mutableIntStateOf(0)
     val standardPageUnderlayOffset = Animatable(0f)
+    var mainProfileUnderlayFraction by mutableFloatStateOf(-0.25f)
     var standardPageUnderlayOffsetFraction by mutableFloatStateOf(0f)
     var searchResultsUnderlayProgress: () -> Float = { 0f }
     fun setStandardPageUnderlayOffset(value: Float) {
@@ -4412,7 +4428,7 @@ fun WeiboApp() {
     var hiddenFeedCardId by remember { mutableStateOf<String?>(null) }
     // The home source outlives nested card transitions on a visited profile.
     var hiddenHomeFeedCardId by remember { mutableStateOf<String?>(null) }
-    var hiddenCardProfileGeneration by remember { mutableStateOf<Int?>(null) }
+    var hiddenCardProfileMount by remember { mutableStateOf<VisitedProfileMount?>(null) }
     var hiddenCardFromMine by remember { mutableStateOf(false) }
     var bottomBarBoundsInRoot by remember { mutableStateOf<Rect?>(null) }
     var detailSystemBackInProgress by remember { mutableStateOf(false) }
@@ -5246,7 +5262,7 @@ fun WeiboApp() {
             restoreVisitedProfileSnapshot(
                 state.visitedProfile,
                 incrementGeneration = false,
-                retainMount = retainProfileMount,
+                retainMount = true,
             )
         } else if (visitedUserId != null || visitedProfile != null) {
             // A retained home/detail stack has no profile to clear. Clearing it
@@ -5319,12 +5335,21 @@ fun WeiboApp() {
     }
 
     fun clearNavExitPendingKind() {
+        val exitingFollowList = navExitPendingKind is NavOverlayKind.FollowList
         nestedDetailReturnAnimating = false
         nestedDetailReturnSnapshot = null
         if (navExitPendingKind is NavOverlayKind.Detail) albumDetailPageSlide = false
         navExitPendingKind = null
         detailSystemBackInProgress = false
         flushDeferredNavRestore()
+        if (exitingFollowList && navOverlayStack.none { it is NavOverlayKind.FollowList }) {
+            followListOverlay = null
+        }
+        if (exitingFollowList && navOverlayStack.lastOrNull() is NavOverlayKind.VisitedProfile &&
+            navStack.lastOrNull()?.let { it.detail == null && it.visitedProfile == null } == true) {
+            // The list returned to the profile, not to the main tab underneath it.
+            navTransitionCoordinator.setStandardPageUnderlayOffset(-0.25f)
+        }
         if (selectedItem == null) {
             hiddenFeedCardId = null
             hiddenHomeFeedCardId = null
@@ -5366,6 +5391,9 @@ fun WeiboApp() {
 
     fun pushNavigation(kind: NavOverlayKind, navigate: () -> Unit) {
         flushDeferredNavRestore()
+        if (kind is NavOverlayKind.VisitedProfile && navOverlayStack.isEmpty()) {
+            navTransitionCoordinator.mainProfileUnderlayFraction = 0f
+        }
         navTransitionCoordinator.setStandardPageUnderlayOffset(0f)
         deferredNavRestoreGeneration += 1
         nestedDetailReturnAnimating = false
@@ -5415,6 +5443,34 @@ fun WeiboApp() {
         // clears its first layout while the profile exits, which briefly reveals a white page.
         navStack = navStack.dropLast(1)
         navOverlayStack = navOverlayStack.dropLast(1)
+        if (exitingKind is NavOverlayKind.Detail &&
+            navOverlayStack.lastOrNull() is NavOverlayKind.VisitedProfile &&
+            navStack.lastOrNull()?.let { it.detail == null && it.visitedProfile == null } == true
+        ) {
+            // Detail return finishes at zero, but the main tab is still covered by the profile.
+            navTransitionCoordinator.setStandardPageUnderlayOffset(-0.25f)
+        }
+        if (exitingKind is NavOverlayKind.FollowList &&
+            navOverlayStack.lastOrNull() is NavOverlayKind.VisitedProfile &&
+            previous.followListOverlay == null && previous.visitedProfile?.mount === visitedProfileMount) {
+            // The source profile never left composition. Keep its live header,
+            // list position and data rather than restoring a stale scroll snapshot.
+            pendingDeferredNavRestore = null
+            deferredNavRestoreGeneration += 1
+            selectedTab = previous.selectedTab
+            bottomBarVisible = previous.bottomBarVisible
+            suppressNextBottomBarAutoShow = true
+            // Preserve the outgoing list's identity/payload until its exit callback.
+            return true
+        }
+        if (exitingKind is NavOverlayKind.Detail &&
+            navOverlayStack.lastOrNull() is NavOverlayKind.VisitedProfile &&
+            previous.visitedProfile?.mount !== visitedProfileMount
+        ) {
+            previous.visitedProfile?.let {
+                restoreVisitedProfileSnapshot(it, incrementGeneration = false, retainMount = true)
+            }
+        }
         if (exitingKind is NavOverlayKind.Detail &&
             navOverlayStack.lastOrNull() is NavOverlayKind.VisitedProfile &&
             previous.detail != null
@@ -5813,6 +5869,10 @@ fun WeiboApp() {
                 }
                 profileReturnBitmap = bitmap
                 navigateBack()
+                // The bitmap already owns B's exit pixels. Restore A behind the
+                // live detail now so a second Back can reveal the correct page.
+                flushDeferredNavRestore()
+                navTransitionCoordinator.setStandardPageUnderlayOffset(0f)
                 scope.launch {
                     profileReturnProgress.snapTo(0f)
                     withFrameNanos { }
@@ -7554,7 +7614,7 @@ fun WeiboApp() {
             navTransitionCoordinator.setStandardPageUnderlayOffset(0f)
             if (sourceBounds != null) {
                 hiddenFeedCardId = item.id
-                hiddenCardProfileGeneration = visitedProfileLoadGeneration.takeIf {
+                hiddenCardProfileMount = visitedProfileMount.takeIf {
                     overlayTopKind(navOverlayStack) == OverlayTop.VisitedProfile
                 }
                 hiddenCardFromMine = fromMine
@@ -8523,8 +8583,7 @@ fun WeiboApp() {
             LocalHiddenFeedCardId provides remember {
                 {
                     hiddenFeedCardId.takeIf {
-                        (visitedUserId != null && hiddenCardProfileGeneration == visitedProfileLoadGeneration) ||
-                            (visitedUserId == null && hiddenCardFromMine && selectedTab == MainTab.Mine)
+                        visitedUserId == null && hiddenCardFromMine && selectedTab == MainTab.Mine
                     }
                 }
             },
@@ -8597,6 +8656,7 @@ fun WeiboApp() {
             // survives any number of profile visits without index restoration races.
             val keepFollowListAlive = followListLayerActive && followListOverlay != null
             val followListNavKind = followListOverlay?.uid?.let { NavOverlayKind.FollowList(it) }
+                ?: (navExitPendingKind as? NavOverlayKind.FollowList)
             val followListExiting = navOverlayKindsMatch(navExitPendingKind, followListNavKind)
             val albumLayerActive = navOverlayStack.any { it == NavOverlayKind.AlbumViewer } && albumViewerState != null
             val albumViewerVisible = overlayTop == OverlayTop.AlbumViewer && albumLayerActive
@@ -8965,7 +9025,12 @@ fun WeiboApp() {
                                 underlayStart,
                                 underlayStart - 0.25f,
                                 animationSpec = tween(NavTransitionDurationMs, easing = NavPageMotionEasing),
-                            ) { value, _ -> navTransitionCoordinator.setStandardPageUnderlayOffset(value) }
+                            ) { value, _ ->
+                                navTransitionCoordinator.setStandardPageUnderlayOffset(value)
+                                if (navStack.lastOrNull()?.let { it.detail == null && it.visitedProfile == null } == true) {
+                                    navTransitionCoordinator.mainProfileUnderlayFraction = value
+                                }
+                            }
                         }
                         if (navOverlayKindsMatch(navEnterPendingKind, visitedProfileNavKind)) navEnterPendingKind = null
                     } finally {
@@ -8980,6 +9045,9 @@ fun WeiboApp() {
                             LocalFeedCardActionMenuController provides visitedProfileActionMenuController,
                             LocalProfileRetainedUi provides (mount.separateRetainedUi ?: LocalProfileRetainedUi.current),
                             LocalProfileUnderlay provides (retained != null),
+                            LocalHiddenFeedCardId provides remember(mount) {
+                                { hiddenFeedCardId.takeIf { hiddenCardProfileMount === mount } }
+                            },
                             LocalLongPostControls provides longPostControls.takeIf { retained == null && visitedProfileVisible },
                         ) {
                             VisitedUserProfileContent(
@@ -9068,14 +9136,15 @@ fun WeiboApp() {
                 // Keep the original composition, including its visible media, below each nested profile.
                 navOverlayStack.forEachIndexed { index, child ->
                     val parent = navOverlayStack.getOrNull(index - 1) as? NavOverlayKind.VisitedProfile
-                    if (child is NavOverlayKind.VisitedProfile && parent != null) {
+                    if ((child is NavOverlayKind.VisitedProfile || child is NavOverlayKind.FollowList ||
+                        child is NavOverlayKind.Detail) && parent != null) {
                         val retained = navStack.getOrNull(index)?.visitedProfile
                         if (retained != null && retained.mount !== visitedProfileMount) {
                             key(retained.mount) {
-                                val revealed = visitedProfileVisible && index == navOverlayStack.lastIndex
+                                val revealed = (visitedProfileVisible || detailOverlayVisible) && index == navOverlayStack.lastIndex
                                 Box(
                                     Modifier.fillMaxSize()
-                                        .zIndex(if (revealed) 589f else -1f)
+                                        .zIndex(if (!revealed) -1f else if (child is NavOverlayKind.Detail) 560f else 589f)
                                         .pointerInput(Unit) {
                                             awaitPointerEventScope {
                                                 while (true) {
@@ -9085,11 +9154,16 @@ fun WeiboApp() {
                                         }
                                         .graphicsLayer {
                                             alpha = if (revealed) 1f else 0f
-                                            translationX = size.width * navTransitionCoordinator.standardPageUnderlayOffsetFraction
+                                            if (child !is NavOverlayKind.Detail || activeDetailSourceBounds == null) {
+                                                translationX = size.width * navTransitionCoordinator.standardPageUnderlayOffsetFraction
+                                            }
                                         }
                                         .drawWithContent {
                                             drawContent()
-                                            val dim = (-navTransitionCoordinator.standardPageUnderlayOffsetFraction / 0.25f)
+                                            val offset = if (child is NavOverlayKind.Detail && activeDetailSourceBounds != null) {
+                                                0f
+                                            } else navTransitionCoordinator.standardPageUnderlayOffsetFraction
+                                            val dim = (-offset / 0.25f)
                                                 .coerceIn(0f, 1f)
                                             drawRect(Color.Black.copy(alpha = 0.20f * dim))
                                         },
@@ -9116,7 +9190,8 @@ fun WeiboApp() {
                         600f
                     } else if (
                         albumViewerVisible || navExitPendingKind == NavOverlayKind.AlbumViewer ||
-                            followListLayerActive || navExitPendingKind is NavOverlayKind.FollowList ||
+                            (followListLayerActive && (overlayTop == OverlayTop.FollowList ||
+                                overlayTop == OverlayTop.VisitedProfile)) || navExitPendingKind is NavOverlayKind.FollowList ||
                             navOverlayStack.indexOfLast { it is NavOverlayKind.VisitedProfile } >
                                 navOverlayStack.indexOfLast { it is NavOverlayKind.Detail }
                     ) 580f else 540f,
@@ -9124,6 +9199,9 @@ fun WeiboApp() {
                     animationKey = visitedProfileLoadGeneration,
                     navKind = visitedProfileNavKind,
                     immediateEnter = true,
+                    syncMainProfileBar = navStack.lastOrNull()?.let {
+                        it.detail == null && it.visitedProfile == null
+                    } == true,
                     onSwipeBack = {
                         // The interactive transition has already finished moving both
                         // pages. Pop directly for every parent, including the home feed.
@@ -9407,7 +9485,11 @@ fun WeiboApp() {
                     pendingExitKind = navExitPendingKind.takeUnless { it is NavOverlayKind.VisitedProfile },
                     pageStackSlide = albumDetailPageSlide,
                     nestedDetailReturnAnimating = nestedDetailReturnAnimating,
-                    sourceReturnZIndex = 580f.takeIf { navStack.lastOrNull()?.visitedProfile != null },
+                    // A follow list retained below the source profile sits at 585.
+                    // Keep the returning card above that ancestor, just as it is
+                    // above the ordinary profile underlay, but below the top page.
+                    sourceReturnZIndex = (if (followListLayerActive) 588f else 580f)
+                        .takeIf { navStack.lastOrNull()?.visitedProfile != null },
                     sourceBounds = activeDetailSourceBounds,
                     sourceImage = activeDetailSourceImage,
                     sourceReturnImage = activeDetailSourceReturnImage ?: activeDetailSourceImage,
@@ -9733,7 +9815,8 @@ fun WeiboApp() {
             val profileEnteringFromMain = navEnterPendingKind is NavOverlayKind.VisitedProfile &&
                 navStack.lastOrNull()?.let { it.detail == null && it.visitedProfile == null } == true
             val profileOverMain = profileLayerActive &&
-                navStack.lastOrNull()?.let { it.detail == null && it.visitedProfile == null && it.bottomBarVisible } == true
+                navStack.getOrNull(navOverlayStack.indexOfFirst { it is NavOverlayKind.VisitedProfile })
+                    ?.let { it.detail == null && it.visitedProfile == null && it.bottomBarVisible } == true
             val bottomBarNavVisible = if (selectedTab == MainTab.Messages) {
                 messagesInboxRoute
             } else {
@@ -9752,8 +9835,11 @@ fun WeiboApp() {
             // Share the same progress with the glass sampling offset and the
             // visible bar, exactly as the detail return does. A separate visual
             // translation samples a different strip and snaps on handoff.
-            val bottomBarSlideProgress by rememberUpdatedState(if (profileOverMain) {
-                (1f + navTransitionCoordinator.standardPageUnderlayOffsetFraction / 0.25f).coerceIn(0f, 1f)
+            val bottomBarSlideProgress by rememberUpdatedState(if (profileOverMain &&
+                (detailLayerActive || followListLayerActive || navExitPendingKind is NavOverlayKind.FollowList)) {
+                0f
+            } else if (profileOverMain) {
+                (1f + navTransitionCoordinator.mainProfileUnderlayFraction / 0.25f).coerceIn(0f, 1f)
             } else animatedBottomBarSlideProgress)
             var bottomBarHeightPx by remember { mutableIntStateOf(0) }
             val homeFeedBarBackdrop = remember(homeContentBackdrop) {
@@ -11049,7 +11135,7 @@ private fun EmoticonText(
         FoldLongPostText(
             text = AnnotatedString(text),
             contentKey = contentKey,
-            enabled = foldLongPost && (!LocalDetailInlineVideoPlayback.current || LocalDetailExitStarted.current),
+            enabled = foldLongPost && !LocalDetailInlineVideoPlayback.current,
             style = style,
         ) { displayed ->
             Text(
@@ -11254,7 +11340,7 @@ withEmoticons + (UrlLinkIconInlineContentKey to urlLinkIconInlineContent(style.f
     FoldLongPostText(
         text = annotatedString,
         contentKey = contentKey + leadingAuthorName.orEmpty(),
-        enabled = foldLongPost && (!LocalDetailInlineVideoPlayback.current || LocalDetailExitStarted.current),
+        enabled = foldLongPost && !LocalDetailInlineVideoPlayback.current,
         style = style,
         inlineContent = inlineContent,
     ) { displayed ->
@@ -25039,6 +25125,10 @@ private fun MineScreen(
                         }
 
                         MineContentTab.Album, MineContentTab.Videos -> {
+                            var albumRequestStarted by remember(profile?.id) { mutableStateOf(albumImages.isNotEmpty()) }
+                            LaunchedEffect(albumLoading, albumLoadingMore, albumImages) {
+                                if (albumLoading || albumLoadingMore || albumImages.isNotEmpty()) albumRequestStarted = true
+                            }
                             val videoPage = MineContentTab.entries[page] == MineContentTab.Videos
                             val albumListState = if (videoPage) videoAlbumListState else photoAlbumListState
                             val visibleMedia = remember(albumImages, videoPage) {
@@ -25054,14 +25144,14 @@ private fun MineScreen(
                             }
                             Box(
                                 modifier = Modifier
-                                    .fillMaxSize()
+                                    .fillMaxSize().background(if (isAppLightTheme()) Color.White else MaterialTheme.colorScheme.surface)
                                     .nestedScroll(profileCollapseConnection),
                             ) {
                                 LazyColumn(
                                     state = albumListState,
                                     flingBehavior = rememberWeiboListFlingBehavior(),
                                     modifier = Modifier
-                                        .fillMaxSize()
+                                        .fillMaxSize().background(if (isAppLightTheme()) Color.White else MaterialTheme.colorScheme.surface)
                                         .pointerInput(albumListState) {
                                             awaitEachGesture {
                                                 val down = awaitFirstDown(
@@ -25080,7 +25170,11 @@ private fun MineScreen(
                                         },
                                     contentPadding = PaddingValues(bottom = 96.dp),
                                 ) {
-                                    if (albumRows.isEmpty()) {
+                                    if (albumRows.isEmpty() && (!albumRequestStarted ||
+                                        albumLoading || albumLoadingMore || isLoading)) {
+                                        item(key = "album-loading") { ProfileAlbumLoadingPlaceholder() }
+                                    } else if (albumRows.isEmpty() && albumRequestStarted &&
+                                        !albumLoading && !albumLoadingMore && !isLoading) {
                                         item(key = "album-empty") {
                                             EmptyState(
                                                 title = if (videoPage) "暂无视频" else "暂无照片",
@@ -27332,7 +27426,7 @@ private fun MineProfileHeader(
                         .fillMaxWidth()
                         .offset(y = -ProfileHeaderCardCoverOverlap)
                         .zIndex(1f),
-                    shape = RoundedCornerShape(ProfileHeaderCardRadius),
+                    shape = androidx.compose.ui.graphics.RectangleShape,
                     color = MaterialTheme.colorScheme.surface,
                     shadowElevation = 0.dp,
                     tonalElevation = 0.dp,
@@ -28460,6 +28554,33 @@ private fun MineContentTabs(
 }
 
 @Composable
+private fun ProfileAlbumLoadingPlaceholder() {
+    val fill = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f)
+    Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        repeat(4) { row ->
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Box(Modifier.width(42.dp)) {
+                    if (row == 0) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Box(Modifier.width(28.dp).height(22.dp).clip(RoundedCornerShape(4.dp)).background(fill))
+                            Box(Modifier.width(36.dp).height(12.dp).clip(RoundedCornerShape(4.dp)).background(fill))
+                        }
+                    }
+                }
+                BoxWithConstraints(Modifier.weight(1f)) {
+                    val cellSize = (maxWidth - 12.dp) / 3
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        repeat(3) {
+                            Box(Modifier.size(cellSize).clip(RoundedCornerShape(6.dp)).background(fill))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun ProfilePostsLoadingPlaceholder() {
     val fill = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f)
     Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -28691,7 +28812,7 @@ private fun AlbumMonthStickyHeader(
         dateLabel = dateLabel,
         modifier = modifier
             .padding(start = 12.dp, top = 6.dp)
-            .background(MaterialTheme.colorScheme.background)
+            .background(if (isAppLightTheme()) Color.White else MaterialTheme.colorScheme.surface)
             .padding(bottom = 2.dp),
     )
 }
@@ -30199,6 +30320,14 @@ private fun fetchRemoteBytes(
             RemoteBytesCache.put(url, bytes)
             return bytes
         }
+    }
+    com.example.myweibo.data.DynamicCoverImage.compose(url) { layer ->
+        fetchRemoteBytes(layer, connectTimeoutMs, readTimeoutMs, maxReadBytes, forceNetwork)
+    }?.let { bytes ->
+        if (bytes.size > maxReadBytes) throw java.io.IOException("Cover exceeds $maxReadBytes bytes")
+        RemoteBytesCache.put(url, bytes)
+        RemoteDiskBytesCache.put(url, bytes)
+        return bytes
     }
     val request = weiboImageRequest(url)
     val call = WeiboImageHttpClient.newCall(request).apply {

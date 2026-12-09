@@ -56,6 +56,7 @@ import androidx.compose.ui.text.withLink
 import androidx.compose.ui.unit.Constraints
 
 private const val FoldedPostLines = 8
+private const val FullPostLineThreshold = 15
 private const val PostPlaceholderTag = "post-inline-placeholder"
 
 internal fun AnnotatedString.Builder.appendPostInlineContent(id: String, alternateText: String) {
@@ -77,11 +78,11 @@ internal fun FoldLongPostText(
     inlineContent: Map<String, InlineTextContent> = emptyMap(),
     content: @Composable (AnnotatedString) -> Unit,
 ) {
+    var expanded by rememberSaveable(contentKey) { mutableStateOf(false) }
     if (!enabled) {
         content(text)
         return
     }
-    var expanded by rememberSaveable(contentKey) { mutableStateOf(false) }
     val transition = updateTransition(expanded, label = "post-expansion")
     val reveal by transition.animateFloat(
         transitionSpec = { tween(220, easing = FastOutSlowInEasing) },
@@ -96,18 +97,18 @@ internal fun FoldLongPostText(
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val folded = remember(text, style, constraints.maxWidth, inlineContent, themeColor) {
             val width = Constraints.fixedWidth(constraints.maxWidth)
-            fun measure(value: AnnotatedString) = measurer.measure(
+            fun measure(value: AnnotatedString, lineLimit: Int = FoldedPostLines) = measurer.measure(
                 text = value,
                 style = style,
                 constraints = width,
-                maxLines = FoldedPostLines,
+                maxLines = lineLimit,
                 placeholders = value.getStringAnnotations(PostPlaceholderTag, 0, value.length).mapNotNull { range ->
                     inlineContent[range.item]?.let {
                         AnnotatedString.Range(it.placeholder, range.start, range.end)
                     }
                 },
             )
-            val original = measure(text)
+            val original = measure(text, FullPostLineThreshold)
             if (!original.hasVisualOverflow) {
                 text
             } else {
@@ -121,7 +122,7 @@ internal fun FoldLongPostText(
                     while (safeEnd > 0 && text[safeEnd - 1].isWhitespace()) safeEnd--
                     return buildAnnotatedString {
                         append(text.subSequence(0, safeEnd))
-                        append("…")
+                        append("...")
                         withLink(
                             LinkAnnotation.Clickable(
                                 tag = "expand-full-post",
