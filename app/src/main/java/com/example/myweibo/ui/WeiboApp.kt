@@ -17390,7 +17390,6 @@ private fun WeiboVideoSurface(
         context.resources.displayMetrics.heightPixels.toFloat()
     }
     val density = LocalDensity.current
-    val minViewportVisiblePx = remember(density) { with(density) { 56.dp.toPx() } }
     // 视口跟踪开启时默认不可见，避免首帧/复用时未测量就出声。
     var isViewportVisible by remember(videoUrl) { mutableStateOf(!trackViewportPause) }
     var pausedByViewport by remember(videoUrl) { mutableStateOf(false) }
@@ -18430,14 +18429,8 @@ private fun WeiboVideoSurface(
             .then(
                 if (trackViewportPause) {
                     Modifier.onGloballyPositioned { coordinates ->
-                        val bounds = coordinates.boundsInWindow()
-                        val visibleTop = max(bounds.top, 0f)
-                        val visibleBottom = min(bounds.bottom, screenHeightPx)
-                        val visibleHeight = (visibleBottom - visibleTop).coerceAtLeast(0f)
-                        val fraction = visibleHeight / bounds.height.coerceAtLeast(1f)
-                        // 提高可见门槛，避免只露出边缘就恢复声音。
-                        // 显式等值守卫：避免每帧都触发 snapshot 写入，减少调度开销。
-                        val newVisible = fraction >= 0.55f && visibleHeight >= minViewportVisiblePx
+                        val bounds = resolveVideoAnchorBounds(coordinates, null)
+                        val newVisible = bounds.height > 0f && bounds.bottom > 0f && bounds.top < screenHeightPx
                         if (isViewportVisible != newVisible) isViewportVisible = newVisible
                     }
                 } else {

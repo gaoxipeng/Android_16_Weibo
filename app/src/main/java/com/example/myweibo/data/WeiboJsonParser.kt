@@ -1688,9 +1688,14 @@ object WeiboJsonParser {
         fun remote(value: String?): String? = value?.let(::normalizeUrl)
             ?.takeIf { it.startsWith("https://") || it.startsWith("http://") }
         val url = remote(page.optNullableString("page_pic")) ?: run {
-            val background = remote(size?.optNullableString("url")) ?: return null
+            val background = remote(picture?.optJSONObject("pic_big")?.optNullableString("url"))
+                ?: remote(picture?.optJSONObject("pic_middle")?.optNullableString("url"))
             val foreground = remote(card.optNullableString("pic_url")) ?: return null
-            DynamicCoverImage.request(background, foreground)
+            when {
+                background != null -> DynamicCoverImage.request(background, foreground)
+                card.optString("card_type") == "107" && card.optString("sub_type") == "0" -> foreground
+                else -> return null
+            }
         }
         return FeedImage(
             id = "dynamic-cover:${page.optNullableString("page_id") ?: status.optString("id")}",
