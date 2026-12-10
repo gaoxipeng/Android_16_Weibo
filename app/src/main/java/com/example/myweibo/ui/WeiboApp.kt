@@ -1047,7 +1047,6 @@ private val HintCapsuleSuccessBg = Color(0xFF34C759)
 private val HintCapsuleSuccessText = Color.White
 private val HintCapsulePlaceholder = Color(0xFFAAAAAA)
 private val HintCapsuleBorderColor = Color(0xFFE6E6E6)
-private val SettingsBottomBarInset = 96.dp
 // 64dp 胶囊高度 + 24dp 底边距 + 12dp 展开动画溢出
 private val LiquidBottomBarReserve = 100.dp
 private val LiquidBottomBarContentGap = 8.dp
@@ -2751,6 +2750,7 @@ private fun upgradeWeiboWebUrl(url: String): String {
 private val LocalDetailInlineVideoPlayback = staticCompositionLocalOf { false }
 private val LocalProfileInlineVideoPlayback = staticCompositionLocalOf { false }
 private val LocalProfileUnderlay = staticCompositionLocalOf { false }
+private val LocalProfilePostsVideoTop = staticCompositionLocalOf<() -> Float> { { 0f } }
 private val LocalShowCommentLikeCount = staticCompositionLocalOf { true }
 private val LocalSetShowCommentLikeCount = staticCompositionLocalOf<(Boolean) -> Unit> { {} }
 private data class FeedTimelineSnapshot(
@@ -2764,7 +2764,6 @@ private class FeedRefreshBehavior(returnToTop: Boolean, hideFeedPosition: Boolea
     var hideFeedPosition by mutableStateOf(hideFeedPosition)
     val timelines = mutableMapOf<Pair<TimelineKind, String?>, FeedTimelineSnapshot>()
     var refreshReturnToTop by mutableStateOf(returnToTop)
-    var lastHomeReselectAt = 0L
     var homeRefreshAwaitingLatest = false
     var homeReselectScrollJob: Job? = null
     var feedRefreshJumpToTop = false
@@ -3371,6 +3370,7 @@ private class NavTransitionCoordinator {
     var activeTransitions by mutableIntStateOf(0)
     val standardPageUnderlayOffset = Animatable(0f)
     var mainProfileUnderlayFraction by mutableFloatStateOf(-0.25f)
+    var settingsCoverProgress by mutableFloatStateOf(0f)
     var standardPageUnderlayOffsetFraction by mutableFloatStateOf(0f)
     var searchResultsUnderlayProgress: () -> Float = { 0f }
     fun setStandardPageUnderlayOffset(value: Float) {
@@ -6000,6 +6000,10 @@ fun WeiboApp() {
             (listOfNotNull(selectedItem) + items + minePosts + visitedPosts).forEach(::collect)
         }.distinctBy { it.id }
         fun openPreparedUser(preparedProfile: UserProfile) {
+        if (selectedTab == MainTab.Feed && navOverlayStack.isEmpty()) {
+            videoPlaybackCoordinator.pauseInlineOnly()
+            videoPlaybackCoordinator.activeKey = null
+        }
         val leavingDetailForProfile = selectedItem != null
         if (leavingDetailForProfile &&
             overlayTopKind(navOverlayStack) != OverlayTop.MediaPreview &&
@@ -6234,7 +6238,6 @@ fun WeiboApp() {
 
 
     fun refreshTimeline(showRefreshHint: Boolean = true, retainPreviousHead: Boolean = !feedRefreshBehavior.refreshReturnToTop) {
-        feedRefreshBehavior.lastHomeReselectAt = 0L
         feedRefreshBehavior.homeRefreshAwaitingLatest = false
         preservedFeedSourceItem = null
         timelineRefreshJob?.cancel()
@@ -6351,20 +6354,15 @@ fun WeiboApp() {
     }
 
     fun reselectHomeTimeline() {
-        val now = android.os.SystemClock.elapsedRealtime()
-        val secondTap = feedRefreshBehavior.lastHomeReselectAt > 0L && now - feedRefreshBehavior.lastHomeReselectAt <= 800L
         feedRefreshBehavior.homeReselectScrollJob?.cancel()
-        if (feedRefreshBehavior.homeRefreshAwaitingLatest) {
+        if (feedRefreshBehavior.homeRefreshAwaitingLatest && feedListState.canScrollBackward) {
             feedRefreshBehavior.homeRefreshAwaitingLatest = false
-            feedRefreshBehavior.lastHomeReselectAt = 0L
             feedRefreshBehavior.feedRefreshJumpToTop = true
             feedRefreshBehavior.homeReselectScrollJob = scope.launch { feedListState.animateScrollToTopSmooth() }
-        } else if (secondTap && !isLoading) {
-            feedRefreshBehavior.lastHomeReselectAt = 0L
+        } else if (!feedListState.canScrollBackward && !isLoading) {
             refreshTimeline(retainPreviousHead = !feedRefreshBehavior.refreshReturnToTop)
             feedRefreshBehavior.homeRefreshAwaitingLatest = !feedRefreshBehavior.refreshReturnToTop
         } else {
-            feedRefreshBehavior.lastHomeReselectAt = now
             feedRefreshBehavior.homeReselectScrollJob = scope.launch { feedListState.animateScrollToTopSmooth() }
         }
     }
@@ -6377,7 +6375,6 @@ fun WeiboApp() {
             )
         }
         feedRefreshBehavior.homeReselectScrollJob?.cancel()
-        feedRefreshBehavior.lastHomeReselectAt = 0L
         feedRefreshBehavior.homeRefreshAwaitingLatest = false
         timelineRefreshJob?.cancel()
         timelineLoadMoreJob?.cancel()
@@ -8492,7 +8489,6 @@ fun WeiboApp() {
         LocalSetRefreshReturnToTop provides { enabled ->
             feedRefreshBehavior.refreshReturnToTop = enabled
             feedDisplaySettingsStore.writeRefreshReturnToTop(enabled)
-            feedRefreshBehavior.lastHomeReselectAt = 0L
             feedRefreshBehavior.homeRefreshAwaitingLatest = false
         },
         LocalSetShowCommentLikeCount provides { enabled ->
@@ -9840,6 +9836,8 @@ fun WeiboApp() {
                 0f
             } else if (profileOverMain) {
                 (1f + navTransitionCoordinator.mainProfileUnderlayFraction / 0.25f).coerceIn(0f, 1f)
+            } else if (selectedTab == MainTab.Mine) {
+                animatedBottomBarSlideProgress * (1f - navTransitionCoordinator.settingsCoverProgress)
             } else animatedBottomBarSlideProgress)
             var bottomBarHeightPx by remember { mutableIntStateOf(0) }
             val homeFeedBarBackdrop = remember(homeContentBackdrop) {
@@ -15093,13 +15091,16 @@ private fun FullscreenImageViewer(
             beginDismiss()
         }
     }
+    val pageSnapSpec = remember { tween<Float>(300, easing = FastOutSlowInEasing) }
     val pagerFling = PagerDefaults.flingBehavior(
         state = pagerState,
         decayAnimationSpec = exponentialDecay(frictionMultiplier = 0.82f),
+        snapAnimationSpec = pageSnapSpec,
     )
     var blockPagerScroll by remember { mutableStateOf(false) }
     val showStatusCaption = onOpenStatus != null && session != null
     val currentPage = pagerState.currentPage
+    LaunchedEffect(currentPage) { blockPagerScroll = false }
     val currentImage = if (currentPage in viewerImages.indices) viewerImageAt(currentPage) else null
     LaunchedEffect(currentPage) {
         onPageChanged?.invoke(currentPage)
@@ -15359,7 +15360,7 @@ private fun FullscreenImageViewer(
                         dismissBoundsProviders = dismissBoundsProviders + (page to provider)
                     },
                     hasMultipleImages = viewerImages.size > 1,
-                    onBlockPagerScroll = { blockPagerScroll = it },
+                    onBlockPagerScroll = { if (page == pagerState.currentPage) blockPagerScroll = it },
                     onDragDismissProgress = {
                         if (page == pagerState.currentPage && !transitionClosing) dragDismissProgress = it
                     },
@@ -15367,7 +15368,7 @@ private fun FullscreenImageViewer(
                         scope.launch {
                             val next = (pagerState.currentPage + delta).coerceIn(0, viewerImages.lastIndex)
                             if (next != pagerState.currentPage) {
-                                pagerState.animateScrollToPage(next)
+                                pagerState.animateScrollToPage(next, animationSpec = pageSnapSpec)
                             }
                         }
                     },
@@ -16117,7 +16118,6 @@ internal fun ZoomableFullscreenImage(
                             zoomAnimationJob?.cancel()
                             dismissTranslationY = 0f
                             scope.launch { dismissSnapAnim.snapTo(0f) }
-                            onBlockPagerScroll(false)
                             val currentScale = latestScaleState.value
                             if (currentScale > 1f) {
                                 zoomAnimationJob = scope.launch {
@@ -16125,7 +16125,10 @@ internal fun ZoomableFullscreenImage(
                                         initialValue = currentScale,
                                         targetValue = 1f,
                                         animationSpec = tween(180),
-                                    ) { value, _ -> scale = value }
+                                    ) { value, _ ->
+                                        scale = value
+                                        updatePagerScrollBlock(value)
+                                    }
                                     zoomAnimationJob = null
                                 }
                                 panOffsetX = 0f
@@ -16148,6 +16151,7 @@ internal fun ZoomableFullscreenImage(
                                             layoutFor(value),
                                         )
                                         scale = value
+                                        updatePagerScrollBlock(value)
                                         panOffsetX = x
                                         panOffsetY = y
                                     }
@@ -17391,6 +17395,7 @@ private fun WeiboVideoSurface(
     }
     val density = LocalDensity.current
     // 视口跟踪开启时默认不可见，避免首帧/复用时未测量就出声。
+    val profilePostsVideoTop = LocalProfilePostsVideoTop.current
     var isViewportVisible by remember(videoUrl) { mutableStateOf(!trackViewportPause) }
     var pausedByViewport by remember(videoUrl) { mutableStateOf(false) }
     val isViewportVisibleState = rememberUpdatedState(isViewportVisible)
@@ -18430,7 +18435,8 @@ private fun WeiboVideoSurface(
                 if (trackViewportPause) {
                     Modifier.onGloballyPositioned { coordinates ->
                         val bounds = resolveVideoAnchorBounds(coordinates, null)
-                        val newVisible = bounds.height > 0f && bounds.bottom > 0f && bounds.top < screenHeightPx
+                        val newVisible = bounds.height > 0f &&
+                            bounds.bottom > profilePostsVideoTop() && bounds.top < screenHeightPx
                         if (isViewportVisible != newVisible) isViewportVisible = newVisible
                     }
                 } else {
@@ -24475,6 +24481,7 @@ private fun MineScreen(
     showPullRefreshIndicator: Boolean = true,
 ) {
     var showSettings by remember { mutableStateOf(false) }
+    val settingsNavTransitions = LocalNavTransitionCoordinator.current
     DisposableEffect(showSettings) {
         onSettingsVisibilityChange(showSettings)
         onDispose { onSettingsVisibilityChange(false) }
@@ -24589,116 +24596,6 @@ private fun MineScreen(
             }
     }
 
-    if (showSettings) {
-        BackHandler {
-            if (showAccountManagement) {
-                showAccountManagement = false
-            } else {
-                showSettings = false
-            }
-        }
-        if (showAccountManagement) {
-            val closeAccountManagement = {
-                coroutineScope.launch {
-                    if (session.hasLoginCookie()) onPersistLoginSession()
-                }
-                showAccountManagement = false
-            }
-            Dialog(
-                onDismissRequest = closeAccountManagement,
-                properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
-            ) {
-                val loginWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
-                SideEffect {
-                    loginWindow?.apply {
-                        setBackgroundDrawable(ColorDrawable(android.graphics.Color.TRANSPARENT))
-                        setDimAmount(0f)
-                        clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
-                        addFlags(WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED)
-                        // Keep legacy IME resizing for Android versions before
-                        // edge-to-edge insets handling became the default.
-                        @Suppress("DEPRECATION")
-                        val resizeMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
-                        setSoftInputMode(resizeMode)
-                    }
-                }
-                SettingsPageShell(
-                title = "\u8D26\u53F7\u7BA1\u7406",
-                onBack = closeAccountManagement,
-            ) {
-                AccountLoginPanel(
-                    session = session,
-                    autoReturnToFeedOnLogin = storedAccounts.isEmpty(),
-                    onLoginSuccess = {
-                        coroutineScope.launch {
-                            delay(150)
-                            val isFirstLogin = storedAccounts.isEmpty()
-                            if (isFirstLogin) {
-                                showAccountManagement = false
-                                showSettings = false
-                            }
-                            onReturnToFeed()
-                            onSyncEmoticons()
-                        }
-                    },
-                    onReturnToFeed = {
-                        coroutineScope.launch {
-                            onPersistLoginSession()
-                        }
-                        showAccountManagement = false
-                        showSettings = false
-                        onReturnToFeed()
-                    },
-                )
-            }
-            }
-        } else {
-            SettingsScreen(
-                hasLoginCookie = hasLoginCookie,
-                accounts = storedAccounts,
-                activeAccountId = activeAccountId,
-                emoticonMap = emoticonMap,
-                emoticonSyncing = emoticonSyncing,
-                backgroundPlaybackEnabled = backgroundPlaybackEnabled,
-                onBackgroundPlaybackChange = onBackgroundPlaybackChange,
-                hideBottomBarOnFeedScroll = hideBottomBarOnFeedScroll,
-                onHideBottomBarOnFeedScrollChange = onHideBottomBarOnFeedScrollChange,
-                bottomBarFrostAmount = bottomBarFrostAmount,
-                onBottomBarFrostAmountChange = onBottomBarFrostAmountChange,
-                onBottomBarFrostAmountCommit = onBottomBarFrostAmountCommit,
-                bottomBarGlassAmount = bottomBarGlassAmount,
-                onBottomBarGlassAmountChange = onBottomBarGlassAmountChange,
-                onBottomBarGlassAmountCommit = onBottomBarGlassAmountCommit,
-                feedThumbnailQuality = feedThumbnailQuality,
-                onFeedThumbnailQualityChange = onFeedThumbnailQualityChange,
-                feedLineSpacing = feedLineSpacing,
-                onFeedLineSpacingChange = onFeedLineSpacingChange,
-                feedFontSize = feedFontSize,
-                onFeedFontSizeChange = onFeedFontSizeChange,
-                feedPreviewItem = feedPreviewItemProvider(),
-                selectedThemeColor = selectedThemeColor,
-                onThemeColorChange = onThemeColorChange,
-                appearanceMode = appearanceMode,
-                onAppearanceModeChange = onAppearanceModeChange,
-                onBack = {
-                    showAccountManagement = false
-                    showSettings = false
-                },
-                onSwitchAccount = onSwitchAccount,
-                onDeleteAccount = onDeleteAccount,
-                onAddAccount = {
-                    coroutineScope.launch {
-                        onPrepareAddAccount()
-                        showAccountManagement = true
-                    }
-                },
-                onSyncEmoticons = onSyncEmoticons,
-            )
-        }
-        return
-    }
-
-
     val topInset = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
 
     val profileContentActive = !LocalProfileUnderlay.current
@@ -24769,6 +24666,8 @@ private fun MineScreen(
         else -> albumListState
     }
     var headerCollapseOffsetPx by retainedUi::collapse
+    var headerToggleJob by remember(retainedUi) { mutableStateOf<Job?>(null) }
+    var profileTabBottom by remember { mutableFloatStateOf(0f) }
     val profileCollapseConnection = remember(
         activeListState,
         collapseThresholdPx,
@@ -24777,6 +24676,7 @@ private fun MineScreen(
     ) {
         object : NestedScrollConnection {
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (available.y != 0f) headerToggleJob?.cancel()
                 val deltaY = available.y
                 if (deltaY < 0f && headerCollapseOffsetPx < collapseThresholdPx) {
                     val consumed = (-deltaY)
@@ -24816,6 +24716,9 @@ private fun MineScreen(
     Column(
         Modifier
             .fillMaxSize()
+            .graphicsLayer {
+                if (enableSettings) translationX = -size.width * 0.25f * settingsNavTransitions.settingsCoverProgress
+            }
             .background(MaterialTheme.colorScheme.background),
     ) {
         AppPullToRefreshBox(
@@ -24866,12 +24769,15 @@ private fun MineScreen(
                                         indication = null,
                                         interactionSource = remember { MutableInteractionSource() },
                                     ) {
-                                        coroutineScope.launch {
-                                            if (headerCollapseOffsetPx > 0f) {
-                                                headerCollapseOffsetPx = 0f
-                                            } else {
-                                                headerCollapseOffsetPx = collapseThresholdPx.toFloat()
-                                            }
+                                        headerToggleJob?.cancel()
+                                        headerToggleJob = coroutineScope.launch {
+                                            activeListState.stopScroll(MutatePriority.UserInput)
+                                            val target = if (headerCollapseOffsetPx > 0f) 0f else collapseThresholdPx.toFloat()
+                                            animate(
+                                                initialValue = headerCollapseOffsetPx,
+                                                targetValue = target,
+                                                animationSpec = tween(NavTransitionDurationMs, easing = NavPageMotionEasing),
+                                            ) { value, _ -> headerCollapseOffsetPx = value }
                                         }
                                     },
                                 verticalArrangement = Arrangement.Center,
@@ -24955,6 +24861,9 @@ private fun MineScreen(
                             .background(MaterialTheme.colorScheme.surface),
                     ) {
                         MineContentTabs(
+                            modifier = Modifier.onGloballyPositioned {
+                                profileTabBottom = it.localToWindow(Offset.Zero).y + it.size.height
+                            },
                             scrollPosition = mineTabScrollPosition,
                             searchPlaceholder = profile?.postSearchPlaceholder ?: "搜索TA的微博",
                             onSearchClick = profile?.takeIf { onSearchUserPosts != null }?.let { user ->
@@ -24989,6 +24898,9 @@ private fun MineScreen(
                         }
                     }
 
+                    CompositionLocalProvider(LocalProfilePostsVideoTop provides {
+                        if (pagerState.currentPage == MineContentTab.Posts.ordinal) profileTabBottom else 0f
+                    }) {
                     HorizontalPager(
                         state = pagerState,
                         userScrollEnabled = !blockMinePagerScroll,
@@ -25247,6 +25159,7 @@ private fun MineScreen(
                     }
                 }
                 }
+                }
             }
         }
     }
@@ -25270,6 +25183,205 @@ private fun MineScreen(
             )
         }
     }
+
+    var settingsDragOffset by remember { mutableFloatStateOf(0f) }
+    val settingsSwipeExclusions = remember { HorizontalSwipeExclusionRegistry() }
+    var settingsPageWidth by remember { mutableIntStateOf(1) }
+    var settingsSwipeJob by remember { mutableStateOf<Job?>(null) }
+    var settingsSwipeCompleted by remember { mutableStateOf(false) }
+    LaunchedEffect(showSettings) {
+        if (showSettings) {
+            settingsDragOffset = 0f
+            settingsSwipeCompleted = false
+        }
+    }
+    AnimatedVisibility(
+        visible = showSettings,
+        modifier = Modifier.fillMaxSize().zIndex(5f).onSizeChanged {
+            settingsPageWidth = it.width.coerceAtLeast(1)
+        }.onGloballyPositioned {
+            settingsSwipeExclusions.setRootOrigin(it.localToRoot(Offset.Zero))
+        }.pointerInput(showSettings, showAccountManagement) {
+            if (!showSettings || showAccountManagement) return@pointerInput
+            val width = size.width.toFloat()
+            fun settle(close: Boolean) {
+                settingsSwipeJob?.cancel()
+                settingsSwipeJob = coroutineScope.launch {
+                    animate(
+                        initialValue = settingsDragOffset,
+                        targetValue = if (close) width else 0f,
+                        animationSpec = tween(NavTransitionDurationMs, easing = NavPageMotionEasing),
+                    ) { value, _ -> settingsDragOffset = value }
+                    if (close) {
+                        settingsSwipeCompleted = true
+                        showSettings = false
+                    }
+                }
+            }
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                if (settingsSwipeExclusions.containsLocal(down.position)) return@awaitEachGesture
+                val tracker = VelocityTracker()
+                tracker.addPosition(down.uptimeMillis, down.position)
+                var dragging = false
+                var released = false
+                var startOffset = 0f
+                while (true) {
+                    val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                    tracker.addPosition(change.uptimeMillis, change.position)
+                    if (!change.pressed) {
+                        released = true
+                        if (dragging) change.consume()
+                        break
+                    }
+                    val displacement = change.position - down.position
+                    if (!dragging) {
+                        val slop = viewConfiguration.touchSlop
+                        if (change.isConsumed || displacement.x < -slop ||
+                            (abs(displacement.y) > slop && abs(displacement.y) > abs(displacement.x) * 1.2f)
+                        ) break
+                        if (displacement.x <= slop) continue
+                        settingsSwipeJob?.cancel()
+                        startOffset = settingsDragOffset
+                        dragging = true
+                    }
+                    change.consume()
+                    settingsDragOffset = (startOffset + displacement.x).coerceIn(0f, width)
+                }
+                if (dragging) {
+                    val commit = released && (settingsDragOffset > width * 0.32f ||
+                        (settingsDragOffset > viewConfiguration.touchSlop * 3 && tracker.calculateVelocity().x > 900f))
+                    settle(commit)
+                }
+            }
+        }.graphicsLayer {
+            translationX = settingsDragOffset
+            if (settingsSwipeCompleted) alpha = 0f
+        },
+        enter = navStackEnterTransition(),
+        exit = if (settingsSwipeCompleted) ExitTransition.None else navStackExitTransition(),
+    ) {
+        val coverProgress by transition.animateFloat(
+            transitionSpec = { tween(NavTransitionDurationMs, easing = NavPageMotionEasing) },
+            label = "settings-page-cover",
+        ) { if (it == androidx.compose.animation.EnterExitState.Visible) 1f else 0f }
+        LaunchedEffect(settingsNavTransitions) {
+            snapshotFlow {
+                (coverProgress - settingsDragOffset / settingsPageWidth).coerceIn(0f, 1f)
+            }.collect { settingsNavTransitions.settingsCoverProgress = it }
+        }
+        DisposableEffect(settingsNavTransitions) {
+            onDispose { settingsNavTransitions.settingsCoverProgress = 0f }
+        }
+        BackHandler(enabled = showSettings) {
+            if (showAccountManagement) {
+                showAccountManagement = false
+            } else {
+                showSettings = false
+            }
+        }
+        if (showAccountManagement) {
+            val closeAccountManagement = {
+                coroutineScope.launch {
+                    if (session.hasLoginCookie()) onPersistLoginSession()
+                }
+                showAccountManagement = false
+            }
+            Dialog(
+                onDismissRequest = closeAccountManagement,
+                properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
+            ) {
+                val loginWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
+                SideEffect {
+                    loginWindow?.apply {
+                        setBackgroundDrawable(ColorDrawable(android.graphics.Color.TRANSPARENT))
+                        setDimAmount(0f)
+                        clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+                        addFlags(WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED)
+                        // Keep legacy IME resizing for Android versions before
+                        // edge-to-edge insets handling became the default.
+                        @Suppress("DEPRECATION")
+                        val resizeMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+                        setSoftInputMode(resizeMode)
+                    }
+                }
+                SettingsPageShell(
+                title = "\u8D26\u53F7\u7BA1\u7406",
+                onBack = closeAccountManagement,
+            ) {
+                AccountLoginPanel(
+                    session = session,
+                    autoReturnToFeedOnLogin = storedAccounts.isEmpty(),
+                    onLoginSuccess = {
+                        coroutineScope.launch {
+                            delay(150)
+                            val isFirstLogin = storedAccounts.isEmpty()
+                            if (isFirstLogin) {
+                                showAccountManagement = false
+                                showSettings = false
+                            }
+                            onReturnToFeed()
+                            onSyncEmoticons()
+                        }
+                    },
+                    onReturnToFeed = {
+                        coroutineScope.launch {
+                            onPersistLoginSession()
+                        }
+                        showAccountManagement = false
+                        showSettings = false
+                        onReturnToFeed()
+                    },
+                )
+            }
+            }
+        } else {
+            CompositionLocalProvider(LocalHorizontalSwipeExclusionRegistry provides settingsSwipeExclusions) {
+            SettingsScreen(
+                hasLoginCookie = hasLoginCookie,
+                accounts = storedAccounts,
+                activeAccountId = activeAccountId,
+                emoticonMap = emoticonMap,
+                emoticonSyncing = emoticonSyncing,
+                backgroundPlaybackEnabled = backgroundPlaybackEnabled,
+                onBackgroundPlaybackChange = onBackgroundPlaybackChange,
+                hideBottomBarOnFeedScroll = hideBottomBarOnFeedScroll,
+                onHideBottomBarOnFeedScrollChange = onHideBottomBarOnFeedScrollChange,
+                bottomBarFrostAmount = bottomBarFrostAmount,
+                onBottomBarFrostAmountChange = onBottomBarFrostAmountChange,
+                onBottomBarFrostAmountCommit = onBottomBarFrostAmountCommit,
+                bottomBarGlassAmount = bottomBarGlassAmount,
+                onBottomBarGlassAmountChange = onBottomBarGlassAmountChange,
+                onBottomBarGlassAmountCommit = onBottomBarGlassAmountCommit,
+                feedThumbnailQuality = feedThumbnailQuality,
+                onFeedThumbnailQualityChange = onFeedThumbnailQualityChange,
+                feedLineSpacing = feedLineSpacing,
+                onFeedLineSpacingChange = onFeedLineSpacingChange,
+                feedFontSize = feedFontSize,
+                onFeedFontSizeChange = onFeedFontSizeChange,
+                feedPreviewItem = feedPreviewItemProvider(),
+                selectedThemeColor = selectedThemeColor,
+                onThemeColorChange = onThemeColorChange,
+                appearanceMode = appearanceMode,
+                onAppearanceModeChange = onAppearanceModeChange,
+                onBack = {
+                    showAccountManagement = false
+                    showSettings = false
+                },
+                onSwitchAccount = onSwitchAccount,
+                onDeleteAccount = onDeleteAccount,
+                onAddAccount = {
+                    coroutineScope.launch {
+                        onPrepareAddAccount()
+                        showAccountManagement = true
+                    }
+                },
+                onSyncEmoticons = onSyncEmoticons,
+            )
+            }
+        }
+    }
+
 
     if (avatarViewerOpen && avatarImage != null) {
         FullscreenImageViewer(
@@ -25390,14 +25502,12 @@ private fun SettingsScreen(
         } else {
             LazyColumn(
                 flingBehavior = rememberWeiboListFlingBehavior(),
-                modifier = Modifier.fillMaxSize().padding(
-                    bottom = SettingsBottomBarInset + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding(),
-                ),
+                modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(
                     start = 16.dp,
                     top = 12.dp,
                     end = 16.dp,
-                    bottom = 12.dp,
+                    bottom = 12.dp + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding(),
                 ),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
@@ -25757,7 +25867,7 @@ private fun SettingsHelpContent() {
             start = 16.dp,
             top = 4.dp,
             end = 16.dp,
-            bottom = SettingsBottomBarInset,
+            bottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding(),
         ),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -26764,6 +26874,7 @@ private fun SettingsGlassSlider(
     leftLabel: String,
     rightLabel: String,
 ) {
+    val swipeExclusionKey = remember { Any() }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Text(title, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
         Text(
@@ -26773,7 +26884,7 @@ private fun SettingsGlassSlider(
         )
     }
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().excludeParentHorizontalSwipe(swipeExclusionKey),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
@@ -27152,8 +27263,7 @@ private fun SettingsEmoticonCard(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .heightIn(max = 360.dp)
-                                .nestedScroll(scrollBoundary)
-                                .verticalScroll(rememberScrollState()),
+                                .nestedScroll(scrollBoundary),
                         ) {
                             val gap = 6.dp
                             val minCellWidth = 44.dp
@@ -27162,12 +27272,14 @@ private fun SettingsEmoticonCard(
                                 .toInt().coerceAtLeast(1)
                             val cellWidth = ((maxWidth - gap * (columnCount - 1)) / columnCount)
                                 .coerceAtMost(maxCellWidth)
-                            Column(
+                            val rows = remember(sortedEmoticons, columnCount) {
+                                sortedEmoticons.chunked(columnCount)
+                            }
+                            LazyColumn(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalArrangement = Arrangement.spacedBy(gap),
                             ) {
-                                sortedEmoticons.chunked(columnCount).forEachIndexed { rowIndex, row ->
-                                    key(rowIndex) {
+                                items(rows, key = { it.first().key }) { row ->
                                         Row(
                                             modifier = Modifier.fillMaxWidth(),
                                             horizontalArrangement = Arrangement.SpaceEvenly,
@@ -27183,7 +27295,6 @@ private fun SettingsEmoticonCard(
                                                 Spacer(Modifier.width(cellWidth))
                                             }
                                         }
-                                    }
                                 }
                             }
                         }
@@ -28370,6 +28481,7 @@ private fun formatMineFollowerCount(value: String): String {
 private fun MineContentTabs(
     scrollPosition: Float,
     onTabSelected: (MineContentTab) -> Unit,
+    modifier: Modifier = Modifier,
     onSearchClick: ((String) -> Unit)? = null,
     searchPlaceholder: String = "搜索TA的微博",
 ) {
@@ -28430,7 +28542,7 @@ private fun MineContentTabs(
     val indicatorOffset = with(density) { indicatorCenterPx.toDp() - indicatorWidth / 2 }
 
     Box(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .padding(start = 12.dp, bottom = 4.dp)
             .onGloballyPositioned { tabsTopWindowY = it.boundsInWindow().top },
