@@ -5,6 +5,25 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PollParseTest {
+    @Test fun quizAnswersAreIndependentOfTheUsersSelection() {
+        val poll = com.example.myweibo.data.pollFromVoteInfo(org.json.JSONObject(
+            """{"vote_type":2,"vote_list":[{"id":"a","content":"甲","is_answer":0,"selected":1},{"id":"b","content":"乙","is_answer":"1","selected":0}]}""",
+        ))
+        assertFalse(poll.options.first().isAnswer)
+        assertTrue(poll.options.last().isAnswer)
+        assertFalse(poll.options.last().selected)
+    }
+    @Test fun picturePollUsesVotesInsteadOfParticipantCount() {
+        val poll = com.example.myweibo.data.pollFromVoteInfo(org.json.JSONObject(
+            """{"part_num":350,"maximum":2,"option_list":[{"title":"新","pic":"//wx3.sinaimg.cn/small/test.jpg","part_num":"205票"},{"title":"旧","part_num":263}]}""",
+        ))
+        assertEquals("https://wx3.sinaimg.cn/small/test.jpg", poll.options.first().imageUrl)
+        val shares = requireNotNull(com.example.myweibo.data.pollVoteShares(poll.options))
+        assertEquals(205.0 / 468, shares.first(), 0.00001)
+        assertEquals(1.0, shares.sum(), 0.00001)
+        assertNull(com.example.myweibo.data.pollVoteShares(listOf(poll.options.last().copy(count = null, countText = null))))
+        assertEquals(listOf(0.0), com.example.myweibo.data.pollVoteShares(listOf(poll.options.last().copy(count = 0))))
+    }
     @Test fun parsesH5CurrentAccountStateWithoutExecutingScripts() {
         val bootstrap = com.example.myweibo.data.parseVotePageBootstrap("""<script>window.__DATA__={"sk":"test-only","vote_info":{"id":"poll_1","title":"问题","status":1,"parted":1,"part_num":"7","maximum":1,"option_list":[{"id":"a","title":"甲","selected":1,"part_num":"5"},{"id":"b","title":"乙","selected":0,"part_num":"2"}]}};</script>""")
         val poll = com.example.myweibo.data.pollFromVoteInfo(bootstrap.getJSONObject("vote_info"))

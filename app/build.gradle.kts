@@ -24,8 +24,8 @@ android {
         applicationId = "com.example.myweibo"
         minSdk = 36
         targetSdk = 36
-        versionCode = 91
-        versionName = "20261210"
+        versionCode = 92
+        versionName = "20261216"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

@@ -101,6 +101,7 @@ import androidx.compose.foundation.gestures.anchoredDraggable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -150,7 +151,6 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.VerticalPager
-import androidx.compose.foundation.pager.PagerDefaults
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -175,7 +175,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -326,6 +325,8 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.compose.animation.core.VectorConverter
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.Constraints
@@ -373,6 +374,7 @@ import com.example.myweibo.data.FeedImage
 import com.example.myweibo.data.isSavableToAlbum
 import com.example.myweibo.data.toAlbumFeedMedia
 import com.example.myweibo.data.FeedItem
+import com.example.myweibo.data.pollVoteShares
 import com.example.myweibo.data.FeedUrlEntity
 import com.example.myweibo.data.LikeUsersPage
 import com.example.myweibo.data.ProfileLookup
@@ -4291,7 +4293,7 @@ fun WeiboApp() {
             scrollByAction = { distance -> searchListState.scrollBy(distance) }
         }
     }
-    var searchImageReturnFieldTop by remember { mutableFloatStateOf(Float.POSITIVE_INFINITY) }
+    var searchFieldBoundsInRoot by remember { mutableStateOf<Rect?>(null) }
     val hotSearchListState = rememberLazyListState()
     val videoPlaybackCoordinator = remember { VideoPlaybackCoordinator() }
     val feedCardActionMenuController = remember { FeedCardActionMenuController() }
@@ -5342,11 +5344,20 @@ fun WeiboApp() {
         navExitPendingKind = null
         detailSystemBackInProgress = false
         flushDeferredNavRestore()
-        if (exitingFollowList && navOverlayStack.none { it is NavOverlayKind.FollowList }) {
-            followListOverlay = null
+        if (exitingFollowList) {
+            // The outgoing list owns the host until its exit finishes. Rebind the
+            // list below the profile only after that transition has been disposed.
+            val parent = navStack.lastOrNull()
+            if (navOverlayStack.lastOrNull() is NavOverlayKind.VisitedProfile && parent?.followListOverlay != null) {
+                followListOverlay = parent.followListOverlay
+                scrollLazyListState(followListFollowingListState, parent.followListFollowingScroll)
+                scrollLazyListState(followListFansListState, parent.followListFansScroll)
+            } else if (navOverlayStack.none { it is NavOverlayKind.FollowList }) {
+                followListOverlay = null
+            }
         }
         if (exitingFollowList && navOverlayStack.lastOrNull() is NavOverlayKind.VisitedProfile &&
-            navStack.lastOrNull()?.let { it.detail == null && it.visitedProfile == null } == true) {
+            navStack.lastOrNull()?.let { it.detail == null && it.visitedProfile == null && it.followListOverlay == null } == true) {
             // The list returned to the profile, not to the main tab underneath it.
             navTransitionCoordinator.setStandardPageUnderlayOffset(-0.25f)
         }
@@ -5445,14 +5456,14 @@ fun WeiboApp() {
         navOverlayStack = navOverlayStack.dropLast(1)
         if (exitingKind is NavOverlayKind.Detail &&
             navOverlayStack.lastOrNull() is NavOverlayKind.VisitedProfile &&
-            navStack.lastOrNull()?.let { it.detail == null && it.visitedProfile == null } == true
+            navStack.lastOrNull()?.let { it.detail == null && it.visitedProfile == null && it.followListOverlay == null } == true
         ) {
             // Detail return finishes at zero, but the main tab is still covered by the profile.
             navTransitionCoordinator.setStandardPageUnderlayOffset(-0.25f)
         }
         if (exitingKind is NavOverlayKind.FollowList &&
             navOverlayStack.lastOrNull() is NavOverlayKind.VisitedProfile &&
-            previous.followListOverlay == null && previous.visitedProfile?.mount === visitedProfileMount) {
+            previous.visitedProfile?.mount === visitedProfileMount) {
             // The source profile never left composition. Keep its live header,
             // list position and data rather than restoring a stale scroll snapshot.
             pendingDeferredNavRestore = null
@@ -8506,6 +8517,15 @@ fun WeiboApp() {
         val hazeState = rememberHazeState()
         // The feed bar must never sample the detail page or its return scrim.
         SideEffect { homeContentBackdrop.isFrozen = feedBackdropFrozenForDetail }
+        val topicSearchOnTop = selectedTab == MainTab.Search &&
+            navOverlayStack.lastOrNull() == NavOverlayKind.TabSwitch
+        val searchUiOnTop = selectedTab == MainTab.Search && (topicSearchOnTop || (
+            visitedUserId == null &&
+            selectedItem == null &&
+            followListOverlay == null &&
+            articleOverlay == null &&
+            mediaPreview == null &&
+            albumViewerState == null))
         val longPostControls = remember { LongPostControls() }
         val menuGlassBackdrop = bottomBarBackdrop
         val searchBarOverlay = remember { SearchBarOverlayController() }
@@ -8641,7 +8661,8 @@ fun WeiboApp() {
                 it is NavOverlayKind.UserPostsSearch
             } as? NavOverlayKind.UserPostsSearch)?.takeIf { userPostsSearchLayerActive }
                 ?: (navExitPendingKind as? NavOverlayKind.UserPostsSearch)
-            val followListLayerActive = navOverlayStack.any { it is NavOverlayKind.FollowList } &&
+            val followListLayerActive = navExitPendingKind !is NavOverlayKind.FollowList &&
+                navOverlayStack.any { it is NavOverlayKind.FollowList } &&
                 followListOverlay != null
             val followListCoveredByVisitedProfile = followListLayerActive &&
                 overlayTop == OverlayTop.VisitedProfile
@@ -8660,15 +8681,6 @@ fun WeiboApp() {
             val mediaPreviewVisible = overlayTop == OverlayTop.MediaPreview && mediaLayerActive
             val articleLayerActive = navOverlayStack.any { it == NavOverlayKind.Article } && articleOverlay != null
             val articleOverlayVisible = overlayTop == OverlayTop.Article && articleLayerActive
-            val topicSearchOnTop = selectedTab == MainTab.Search &&
-                navOverlayStack.lastOrNull() == NavOverlayKind.TabSwitch
-            val searchUiOnTop = selectedTab == MainTab.Search && (topicSearchOnTop || (
-                visitedUserId == null &&
-                detailOverlayItem == null &&
-                followListOverlay == null &&
-                articleOverlay == null &&
-                mediaPreview == null &&
-                albumViewerState == null))
             Box(Modifier.matchParentSize()) {
             Box(
                 Modifier
@@ -8941,7 +8953,7 @@ fun WeiboApp() {
                         LocalImageReturnBarTop provides {
                             minOf(
                                 imageReturnBarTop,
-                                if (searchUiOnTop && bottomBarVisible) searchImageReturnFieldTop
+                                if (searchUiOnTop && bottomBarVisible) searchFieldBoundsInRoot?.top ?: Float.POSITIVE_INFINITY
                                 else Float.POSITIVE_INFINITY,
                             )
                         },
@@ -9023,7 +9035,7 @@ fun WeiboApp() {
                                 animationSpec = tween(NavTransitionDurationMs, easing = NavPageMotionEasing),
                             ) { value, _ ->
                                 navTransitionCoordinator.setStandardPageUnderlayOffset(value)
-                                if (navStack.lastOrNull()?.let { it.detail == null && it.visitedProfile == null } == true) {
+                                if (navStack.lastOrNull()?.let { it.detail == null && it.visitedProfile == null && it.followListOverlay == null } == true) {
                                     navTransitionCoordinator.mainProfileUnderlayFraction = value
                                 }
                             }
@@ -9196,7 +9208,7 @@ fun WeiboApp() {
                     navKind = visitedProfileNavKind,
                     immediateEnter = true,
                     syncMainProfileBar = navStack.lastOrNull()?.let {
-                        it.detail == null && it.visitedProfile == null
+                        it.detail == null && it.visitedProfile == null && it.followListOverlay == null
                     } == true,
                     onSwipeBack = {
                         // The interactive transition has already finished moving both
@@ -9809,10 +9821,10 @@ fun WeiboApp() {
             val topicSearchForeground = topicSearchOnTop
             // Keep the source bar intact until the incoming profile has covered it.
             val profileEnteringFromMain = navEnterPendingKind is NavOverlayKind.VisitedProfile &&
-                navStack.lastOrNull()?.let { it.detail == null && it.visitedProfile == null } == true
+                navStack.lastOrNull()?.let { it.detail == null && it.visitedProfile == null && it.followListOverlay == null } == true
             val profileOverMain = profileLayerActive &&
                 navStack.getOrNull(navOverlayStack.indexOfFirst { it is NavOverlayKind.VisitedProfile })
-                    ?.let { it.detail == null && it.visitedProfile == null && it.bottomBarVisible } == true
+                    ?.let { it.detail == null && it.visitedProfile == null && it.followListOverlay == null && it.bottomBarVisible } == true
             val bottomBarNavVisible = if (selectedTab == MainTab.Messages) {
                 messagesInboxRoute
             } else {
@@ -9820,7 +9832,7 @@ fun WeiboApp() {
                     ((visitedUserId == null || profileIsExiting) && followListOverlay == null &&
                         (selectedItem == null || detailExiting || detailSwipeReturningHome)))
             }
-            val bottomBarRequestedVisible = bottomBarNavVisible &&
+            val bottomBarRequestedVisible = bottomBarNavVisible && !followListLayerActive &&
                 (!detailLayerActive || detailExiting || detailSwipeReturningHome) &&
                 (bottomBarVisible || profileOverMain || (selectedTab == MainTab.Messages && messagesInboxRoute))
             val animatedBottomBarSlideProgress by animateFloatAsState(
@@ -9899,7 +9911,8 @@ fun WeiboApp() {
                 // Keep the field mounted while Search owns the tab. The screen's
                 // active flag is updated after composition when detail hands back.
                 if (selectedTab == MainTab.Search) {
-                    val showSearchBar = searchUiOnTop || keepSearchBarForDetail
+                    val showSearchBar = searchUiOnTop || keepSearchBarForDetail ||
+                        profileOverMain || (profileIsExiting && bottomBarRequestedVisible)
                     val fieldBottom = searchBarOverlay.bottomPadding
                     val menuEnabled = searchUiOnTop && bottomBarRequestedVisible
                     val showModeMenu = menuEnabled && modeMenuOpen
@@ -9981,8 +9994,7 @@ fun WeiboApp() {
                             glassAmount = bottomBarGlassAmount,
                             modifier = Modifier.fillMaxWidth().onGloballyPositioned { coordinates ->
                                 val bounds = coordinates.boundsInRoot()
-                                searchImageReturnFieldTop = if (bounds.height > 0f) bounds.top
-                                else Float.POSITIVE_INFINITY
+                                searchFieldBoundsInRoot = bounds.takeIf { it.height > 0f }
                             },
                         )
                     }
@@ -10613,7 +10625,9 @@ fun WeiboApp() {
             // controls; each visible prose section owns its own collapse button.
             LongPostCollapseOverlay(
                     controls = longPostControls,
-                    barBounds = bottomBarBoundsInRoot.takeIf { bottomBarVisible },
+                    barBounds = if (searchUiOnTop && bottomBarVisible) {
+                        searchFieldBoundsInRoot ?: bottomBarBoundsInRoot
+                    } else bottomBarBoundsInRoot.takeIf { bottomBarVisible },
                     backdrop = menuGlassBackdrop,
                     frostAmount = bottomBarFrostAmount,
                     glassAmount = bottomBarGlassAmount,
@@ -12207,60 +12221,98 @@ private fun FeedPollCard(item: FeedItem, onUrlEntityClick: ((FeedUrlEntity) -> U
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Text(poll.title, fontWeight = FontWeight.Medium, fontSize = 14.sp)
-        poll.options.forEach { option ->
-            val highlighted = option.selected || option.id in draftIds
-            Row(
-                Modifier.fillMaxWidth().clip(RoundedCornerShape(6.dp))
-                    .background(if (highlighted) {
-                        if (isAppLightTheme()) Color(0xFFDDEBFC) else Color(0xFF293C56)
-                    } else MaterialTheme.colorScheme.surface)
-                    .border(0.5.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.10f), RoundedCornerShape(6.dp))
-                    .clickable(enabled = fresh && !busy && !poll.isEnded && option.id != null) {
-                        val id = option.id ?: return@clickable
-                        when {
-                            poll.hasVoted && option.selected -> execute(true, emptyList())
-                            poll.hasVoted -> messenger("请先取消原投票", "点击已投选项即可取消")
-                            poll.maximum > 1 -> {
-                                draftIds = if (id in draftIds) draftIds - id
-                                    else if (draftIds.size < poll.maximum) draftIds + id else draftIds
-                            }
-                            else -> execute(false, listOf(id))
-                        }
+        val showResults = poll.hasVoted || poll.isEnded
+        val shares = remember(poll.options, showResults) { if (showResults) pollVoteShares(poll.options) else null }
+        val tint = MaterialTheme.colorScheme.primary
+        val hasAnswer = poll.options.any { it.isAnswer } || initial.options.any { it.isAnswer }
+        val originals = poll.options.mapIndexed { index, option ->
+            initial.options.firstOrNull { option.id != null && it.id == option.id }
+                ?: initial.options.getOrNull(index)?.takeIf { it.text == option.text }
+        }
+        val pictures = poll.options.mapIndexed { index, option -> originals[index]?.imageUrl ?: option.imageUrl }
+        val imagePoll = pictures.any { it != null }
+        val columns = if (imagePoll) 2 else 1
+        poll.options.indices.chunked(columns).forEach { indices ->
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                indices.forEach { index ->
+                    val option = poll.options[index]
+                    val share = shares?.getOrNull(index)
+                    val picture = pictures[index]
+                    val highlighted = option.selected || option.id in draftIds
+                    val correct = option.isAnswer || originals[index]?.isAnswer == true
+                    val wrong = showResults && option.selected && !correct && hasAnswer
+                    val marker = when {
+                        showResults && correct -> "正确"
+                        wrong -> "错误"
+                        highlighted -> "已选"
+                        else -> null
                     }
-                    .padding(horizontal = 10.dp, vertical = 5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                val votes = if (poll.hasVoted) option.count?.toString() ?: option.countText else null
-                Layout(
-                    modifier = Modifier.fillMaxWidth(),
-                    content = {
-                        Text(option.text, fontSize = 14.sp, textAlign = TextAlign.Center)
-                        votes?.let {
-                            Text(
-                                if (it.endsWith("票")) it else "${it}票",
-                                modifier = Modifier.padding(start = 8.dp),
-                                fontSize = 13.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+                    val color = when {
+                        showResults && correct -> Color(0xFF16855C)
+                        wrong -> MaterialTheme.colorScheme.error
+                        else -> tint
+                    }
+                    val votes = if (showResults) option.count?.toString() ?: option.countText else null
+                    val countLabel = votes?.let { if (it.endsWith("票")) it else "${it}票" }.orEmpty()
+                    val percent = share?.let { String.format(java.util.Locale.ROOT, "%.1f%%", it * 100) }.orEmpty()
+                    Column(
+                        Modifier.weight(1f).clip(RoundedCornerShape(8.dp))
+                            .background(MaterialTheme.colorScheme.surface)
+                            .drawBehind {
+                                if (highlighted) drawRect(color.copy(alpha = 0.08f))
+                                if (share != null) drawRect(color.copy(alpha = 0.15f),
+                                    size = size.copy(width = size.width * share.toFloat()))
+                            }
+                            .border(if (marker != null) 1.dp else 0.5.dp,
+                                if (marker != null) color else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.12f),
+                                RoundedCornerShape(8.dp))
+                            .clickable(enabled = fresh && !busy && !poll.isEnded && option.id != null) {
+                                val id = option.id ?: return@clickable
+                                when {
+                                    poll.hasVoted && option.selected -> execute(true, emptyList())
+                                    poll.hasVoted -> messenger("请先取消原投票", "点击已投选项即可取消")
+                                    poll.maximum > 1 -> {
+                                        draftIds = if (id in draftIds) draftIds - id
+                                            else if (draftIds.size < poll.maximum) draftIds + id else draftIds
+                                    }
+                                    else -> execute(false, listOf(id))
+                                }
+                            },
+                    ) {
+                        if (imagePoll) {
+                            Box(Modifier.fillMaxWidth().aspectRatio(1f)) {
+                                if (picture != null) RemoteImage(
+                                    url = picture, modifier = Modifier.fillMaxSize(),
+                                    contentScale = ContentScale.Crop, maxDecodeDim = 720,
+                                )
+                                if (marker != null) Text(marker,
+                                    Modifier.align(Alignment.TopEnd).padding(6.dp)
+                                        .background(color, RoundedCornerShape(6.dp)).padding(horizontal = 6.dp, vertical = 2.dp),
+                                    fontSize = 12.sp, color = Color.White)
+                            }
+                            Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp)) {
+                                Text(option.text, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text(countLabel, Modifier.weight(1f), fontSize = 12.sp, maxLines = 1,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Text(percent, fontSize = 12.sp, color = color, maxLines = 1)
+                                }
+                            }
+                        } else {
+                            Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically) {
+                                Text(option.text, Modifier.weight(1f), fontSize = 14.sp, textAlign = TextAlign.Start)
+                                Text(marker.orEmpty(), Modifier.width(36.dp), fontSize = 12.sp, color = color, maxLines = 1)
+                                Column(Modifier.width(68.dp), horizontalAlignment = Alignment.End) {
+                                    Text(percent, fontSize = 13.sp, lineHeight = 16.sp, color = color, maxLines = 1)
+                                    Text(countLabel, fontSize = 12.sp, lineHeight = 16.sp, maxLines = 1,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
                         }
-                    },
-                ) { measurables, constraints ->
-                    val width = constraints.maxWidth
-                    val count = measurables.getOrNull(1)?.measure(
-                        constraints.copy(minWidth = 0, maxWidth = width / 3, minHeight = 0),
-                    )
-                    // Reserve the same space on both sides so the label stays centered after voting.
-                    val sideWidth = count?.width ?: 0
-                    val labelWidth = width - 2 * sideWidth
-                    val label = measurables[0].measure(
-                        constraints.copy(minWidth = labelWidth, maxWidth = labelWidth, minHeight = 0),
-                    )
-                    val height = maxOf(constraints.minHeight, label.height, count?.height ?: 0)
-                    layout(width, height) {
-                        label.placeRelative(sideWidth, (height - label.height) / 2)
-                        count?.placeRelative(width - count.width, (height - count.height) / 2)
                     }
                 }
+                if (indices.size < columns) Spacer(Modifier.weight(1f))
             }
         }
         val deadline = remember(poll.endTime) {
@@ -12276,7 +12328,6 @@ private fun FeedPollCard(item: FeedItem, onUrlEntityClick: ((FeedUrlEntity) -> U
         }
         val summary = listOfNotNull(poll.participantCount?.let { "${it}人参与" }, deadline).joinToString("  ")
         if (summary.isNotEmpty()) Text(summary, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        if (busy) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp))
         voteId?.let { controller?.errors?.get(it) }?.let { message ->
             Text(message, color = MaterialTheme.colorScheme.error, fontSize = 12.sp,
                 modifier = Modifier.clickable { voteId?.let { scope.launch { controller?.refresh(it) } } })
@@ -14043,8 +14094,8 @@ private fun VideoPeekOverlay(
                         videoPeekController.previewBoundsInWindow = bounds.translate(overlayWindowOrigin)
                     }
                 },
-                shadowElevation = if (layoutProgress > 0.28f && expandProgress == 0f) {
-                    if (isDocked) 8.dp else 16.dp
+                shadowElevation = if (isDocked && layoutProgress > 0.28f && expandProgress == 0f) {
+                    8.dp
                 } else {
                     0.dp
                 },
@@ -15091,16 +15142,8 @@ private fun FullscreenImageViewer(
             beginDismiss()
         }
     }
-    val pageSnapSpec = remember { tween<Float>(300, easing = FastOutSlowInEasing) }
-    val pagerFling = PagerDefaults.flingBehavior(
-        state = pagerState,
-        decayAnimationSpec = exponentialDecay(frictionMultiplier = 0.82f),
-        snapAnimationSpec = pageSnapSpec,
-    )
-    var blockPagerScroll by remember { mutableStateOf(false) }
     val showStatusCaption = onOpenStatus != null && session != null
     val currentPage = pagerState.currentPage
-    LaunchedEffect(currentPage) { blockPagerScroll = false }
     val currentImage = if (currentPage in viewerImages.indices) viewerImageAt(currentPage) else null
     LaunchedEffect(currentPage) {
         onPageChanged?.invoke(currentPage)
@@ -15305,8 +15348,6 @@ private fun FullscreenImageViewer(
             )
             HorizontalPager(
                 state = pagerState,
-                flingBehavior = pagerFling,
-                userScrollEnabled = !blockPagerScroll,
                 modifier = Modifier
                     .fillMaxSize()
                     .then(
@@ -15347,6 +15388,11 @@ private fun FullscreenImageViewer(
                     openingLongImageProgress = transition.takeIf {
                         activeMorph && (openingLongImage || transitionClosing && imageAspect < 0.5f)
                     },
+                    longImageReturnProgress = (1f - transition).takeIf {
+                        activeMorph && transitionClosing && imageAspect < 0.5f
+                    },
+                    returnThumbnailTopAligned = onPrepareDismiss == null &&
+                        (pageImage.height ?: 0) > (pageImage.width ?: Int.MAX_VALUE).toLong() * 3L,
                     transitionPreviewSize = if (activeMorph) androidx.compose.ui.geometry.Size(
                         morphWidth / uniformScale.coerceAtLeast(0.01f),
                         morphHeight / uniformScale.coerceAtLeast(0.01f),
@@ -15360,17 +15406,8 @@ private fun FullscreenImageViewer(
                         dismissBoundsProviders = dismissBoundsProviders + (page to provider)
                     },
                     hasMultipleImages = viewerImages.size > 1,
-                    onBlockPagerScroll = { if (page == pagerState.currentPage) blockPagerScroll = it },
                     onDragDismissProgress = {
                         if (page == pagerState.currentPage && !transitionClosing) dragDismissProgress = it
-                    },
-                    onRequestPageChange = { delta ->
-                        scope.launch {
-                            val next = (pagerState.currentPage + delta).coerceIn(0, viewerImages.lastIndex)
-                            if (next != pagerState.currentPage) {
-                                pagerState.animateScrollToPage(next, animationSpec = pageSnapSpec)
-                            }
-                        }
                     },
                 )
             }
@@ -15554,19 +15591,6 @@ private fun computeFullscreenMaxZoomScale(
     ).coerceAtMost(FullscreenDynamicMaxZoomScale)
 }
 
-private fun computeVisibleBlackBars(
-    offsetY: Float,
-    layout: FitImageLayout,
-    scale: Float,
-    containerHeightPx: Float,
-): Pair<Float, Float> {
-    val scaledHeight = layout.fitHeightPx * scale
-    val centerY = containerHeightPx / 2f + offsetY
-    val top = (centerY - scaledHeight / 2f).coerceAtLeast(0f)
-    val bottom = (containerHeightPx - (centerY + scaledHeight / 2f)).coerceAtLeast(0f)
-    return top to bottom
-}
-
 private suspend fun flingPanOffset(
     start: Float,
     initialVelocity: Float,
@@ -15585,8 +15609,8 @@ private suspend fun flingPanOffset(
     )
     animationState.animateDecay(decaySpec) {
         onUpdate(value.coerceIn(min, max))
+        if ((value <= min && velocity < 0f) || (value >= max && velocity > 0f)) cancelAnimation()
     }
-    onUpdate(animationState.value.coerceIn(min, max))
 }
 
 @Composable
@@ -15598,6 +15622,8 @@ internal fun ZoomableFullscreenImage(
     transitionPreviewBitmap: Bitmap? = null,
     transitionPreviewSize: androidx.compose.ui.geometry.Size? = null,
     openingLongImageProgress: Float? = null,
+    longImageReturnProgress: Float? = null,
+    returnThumbnailTopAligned: Boolean = false,
     resolvedForViewer: Boolean = false,
     onDismiss: () -> Unit,
     onDismissFromBounds: (Rect) -> Unit = { onDismiss() },
@@ -15606,9 +15632,7 @@ internal fun ZoomableFullscreenImage(
     isActive: Boolean = true,
     imageOwner: FeedItem? = null,
     relatedPosts: List<FeedItem> = emptyList(),
-    onBlockPagerScroll: (Boolean) -> Unit = {},
     onDragDismissProgress: (Float) -> Unit = {},
-    onRequestPageChange: (Int) -> Unit = {},
 ) {
     val context = LocalContext.current
     val resolvedImage = remember(image, imageOwner, relatedPosts) {
@@ -15646,7 +15670,6 @@ internal fun ZoomableFullscreenImage(
         zoomAnimationJob?.cancel()
         zoomAnimationJob = null
         panOffsetX = 0f
-        onBlockPagerScroll(false)
         onDragDismissProgress(0f)
         actionMenuOffset = null
         actionMenuVisible = false
@@ -15718,9 +15741,7 @@ internal fun ZoomableFullscreenImage(
         val density = LocalDensity.current
         val containerWidthPx = with(density) { maxWidth.toPx() }
         val containerHeightPx = with(density) { maxHeight.toPx() }
-        val blackBarThresholdPx = containerHeightPx / 3f
         val dismissReleaseThresholdPx = containerHeightPx * 0.14f
-        val pageSwitchThresholdPx = 80f
 
         val containerAspect = remember(maxWidth, maxHeight) {
             val width = maxWidth.value.coerceAtLeast(1f)
@@ -15767,7 +15788,11 @@ internal fun ZoomableFullscreenImage(
         }
         val latestScaleState = rememberUpdatedState(scale)
         val latestPanOffsetXState = rememberUpdatedState(panOffsetX)
-        val latestPanOffsetYState = rememberUpdatedState(panOffsetY)
+        var dismissAnchorY by remember(resolvedImage.largeUrl) { mutableFloatStateOf(0f) }
+
+        // Keep the point under the finger fixed as the full image shrinks.
+        fun translatedY(offset: Float, shrink: Float): Float =
+            panOffsetY * shrink + dismissAnchorY * (1f - shrink) + offset
         val latestActionMenuVisibleState = rememberUpdatedState(actionMenuVisible)
 
         fun layoutFor(currentScale: Float) =
@@ -15775,11 +15800,6 @@ internal fun ZoomableFullscreenImage(
 
         fun clampPan(x: Float, y: Float, layout: FitImageLayout): Pair<Float, Float> =
             x.coerceIn(-layout.maxPanX, layout.maxPanX) to y.coerceIn(-layout.maxPanY, layout.maxPanY)
-
-        fun updatePagerScrollBlock(currentScale: Float) {
-            // Zoomed paging is handled below; the pager must not take over mid-pan.
-            onBlockPagerScroll(currentScale > 1.01f)
-        }
 
         fun isInsideDisplayedImage(point: Offset): Boolean {
             val dismissOffset = dismissTranslationY + dismissSnapAnim.value
@@ -15790,7 +15810,7 @@ internal fun ZoomableFullscreenImage(
             val displayedWidth = layout.fitWidthPx * currentScale * dragScale
             val displayedHeight = layout.fitHeightPx * currentScale * dragScale
             val centerX = containerWidthPx / 2f + panOffsetX
-            val centerY = containerHeightPx / 2f + panOffsetY + dismissOffset
+            val centerY = containerHeightPx / 2f + translatedY(dismissOffset, dragScale)
             return point.x in (centerX - displayedWidth / 2f)..(centerX + displayedWidth / 2f) &&
                 point.y in (centerY - displayedHeight / 2f)..(centerY + displayedHeight / 2f)
         }
@@ -15804,7 +15824,7 @@ internal fun ZoomableFullscreenImage(
             val displayedWidth = layout.fitWidthPx * currentScale * dragScale
             val displayedHeight = layout.fitHeightPx * currentScale * dragScale
             val centerX = containerWidthPx / 2f + latestPanOffsetXState.value
-            val centerY = containerHeightPx / 2f + latestPanOffsetYState.value + dismissOffset
+            val centerY = containerHeightPx / 2f + translatedY(dismissOffset, dragScale)
             return Rect(
                 left = centerX - displayedWidth / 2f,
                 top = centerY - displayedHeight / 2f,
@@ -15844,17 +15864,26 @@ internal fun ZoomableFullscreenImage(
                         var postPinchPanOrigin: Offset? = null
                         var dismissing = false
                         var lockedAxis: FullscreenDragAxis? = null
-                        var horizontalPageDragAccum = 0f
+                        var paging = false
                         val boxCenterX = containerWidthPx / 2f
                         val boxCenterY = containerHeightPx / 2f
-                        val down = awaitFirstDown(requireUnconsumed = false)
+                        // Claim a fling-stop before detectTapGestures queues a delayed single tap.
+                        // A subsequent drag must never release that pending tap as a dismissal.
+                        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                        val stoppingPan = panInertiaJob?.isActive == true
+                        if (stoppingPan) down.consume()
                         panInertiaJob?.cancel()
                         zoomAnimationJob?.cancel()
                         zoomAnimationJob = null
                         var gestureScale = latestScaleState.value
                         var gesturePanOffsetX = latestPanOffsetXState.value
-                        var gesturePanOffsetY = latestPanOffsetYState.value
+                        var gesturePanOffsetY = panOffsetY
                         val startLayout = layoutFor(gestureScale)
+                        // Only a fresh outward swipe at the corresponding edge can close the viewer.
+                        val startedAtTop = gesturePanOffsetY >= startLayout.maxPanY - 1f
+                        val startedAtBottom = gesturePanOffsetY <= -startLayout.maxPanY + 1f
+                        var mayDismissFromEdge = startedAtTop || startedAtBottom
+                        var dismissDirection = 0f
                         var mayPageNext = startLayout.maxPanX <= 1f ||
                             gesturePanOffsetX <= -startLayout.maxPanX + 4f
                         var mayPagePrevious = startLayout.maxPanX <= 1f ||
@@ -15866,6 +15895,11 @@ internal fun ZoomableFullscreenImage(
                             if (pressed.isEmpty()) break
 
                             if (pressed.size >= 2) {
+                                if (dismissing) onDragDismissProgress(0f)
+                                dismissing = false
+                                dismissDirection = 0f
+                                mayDismissFromEdge = false
+                                paging = false
                                 mayPageNext = false
                                 mayPagePrevious = false
                                 if (!pinching) {
@@ -15895,7 +15929,6 @@ internal fun ZoomableFullscreenImage(
                                     panOffsetY = gesturePanOffsetY
                                     scale = newScale
                                     gestureScale = newScale
-                                    updatePagerScrollBlock(newScale)
                                 }
                                 lastDistance = distance
                                 event.changes.forEach { it.consume() }
@@ -15915,7 +15948,7 @@ internal fun ZoomableFullscreenImage(
                                 val delta = change.position - change.previousPosition
                                 gestureScale = latestScaleState.value
                                 gesturePanOffsetX = latestPanOffsetXState.value
-                                gesturePanOffsetY = latestPanOffsetYState.value
+                                gesturePanOffsetY = panOffsetY
                                 if (lockedAxis == null) {
                                     val absX = abs(totalDrag.x)
                                     val absY = abs(totalDrag.y)
@@ -15928,63 +15961,34 @@ internal fun ZoomableFullscreenImage(
                                     }
                                 }
                                 val layout = layoutFor(gestureScale)
-                                val (blackTop, blackBottom) = computeVisibleBlackBars(
-                                    gesturePanOffsetY,
-                                    layout,
-                                    gestureScale,
-                                    containerHeightPx,
-                                )
-                                val atLongImageTop = opensAtFullWidth && gestureScale <= initialScale * 1.01f &&
-                                    gesturePanOffsetY >= layout.maxPanY - touchSlop
-                                val canDismissDown = delta.y > 0 && (blackTop >= blackBarThresholdPx || atLongImageTop)
-                                val canDismissUp = blackBottom >= blackBarThresholdPx && delta.y < 0
-                                val canDismissVertically = lockedAxis == FullscreenDragAxis.Vertical &&
-                                    (dismissing || canDismissDown || canDismissUp ||
-                                    (
-                                        gestureScale <= 1.01f &&
-                                            abs(totalDrag.y) > 48f &&
-                                            abs(totalDrag.y) > abs(totalDrag.x) * 1.35f
-                                        ))
-
-                                updatePagerScrollBlock(gestureScale)
-
-                                if (gestureScale <= 1.01f && lockedAxis == FullscreenDragAxis.Horizontal) {
-                                    dismissTranslationY = 0f
-                                    onBlockPagerScroll(false)
-                                    continue
-                                }
-
-                                if (
-                                    gestureScale > 1.01f &&
-                                    hasMultipleImages &&
-                                    abs(delta.x) > abs(delta.y) * 0.55f
-                                ) {
-                                    val atLeftEdge = layout.maxPanX <= 1f || gesturePanOffsetX <= -layout.maxPanX + 4f
-                                    val atRightEdge = layout.maxPanX <= 1f || gesturePanOffsetX >= layout.maxPanX - 4f
-                                    val swipeToNext = mayPageNext && atLeftEdge && delta.x < 0
-                                    val swipeToPrev = mayPagePrevious && atRightEdge && delta.x > 0
-                                    if (swipeToNext || swipeToPrev) {
-                                        horizontalPageDragAccum += delta.x
-                                        if (horizontalPageDragAccum < -pageSwitchThresholdPx) {
-                                            onRequestPageChange(1)
-                                            horizontalPageDragAccum = 0f
-                                            change.consume()
-                                            break
-                                        } else if (horizontalPageDragAccum > pageSwitchThresholdPx) {
-                                            onRequestPageChange(-1)
-                                            horizontalPageDragAccum = 0f
-                                            change.consume()
-                                            break
+                                if (mayDismissFromEdge && hypot(totalDrag.x, totalDrag.y) > touchSlop) {
+                                    mayDismissFromEdge = false
+                                    if (lockedAxis == FullscreenDragAxis.Vertical) {
+                                        dismissDirection = when {
+                                            startedAtTop && totalDrag.y > 0f -> 1f
+                                            startedAtBottom && totalDrag.y < 0f -> -1f
+                                            else -> 0f
                                         }
-                                        change.consume()
-                                        if (!change.pressed) break
-                                        continue
                                     }
                                 }
 
-                                if (canDismissVertically) {
+                                // Leave outward horizontal drags to HorizontalPager from the
+                                // first movement past slop. Keep ownership until finger up,
+                                // including reversals, so both scales share drag and fling physics.
+                                if (!paging && !panningZoomed && hasMultipleImages &&
+                                    lockedAxis == FullscreenDragAxis.Horizontal &&
+                                    ((totalDrag.x < 0f && mayPageNext) || (totalDrag.x > 0f && mayPagePrevious))
+                                ) {
+                                    paging = true
+                                }
+                                if (paging) continue
+                                if (dismissDirection != 0f) {
+                                    if (!dismissing) {
+                                        dismissAnchorY = if (startLayout.maxPanY > 1f) down.position.y - boxCenterY else 0f
+                                    }
                                     dismissing = true
-                                    dismissTranslationY += delta.y
+                                    val outwardDistance = (dismissTranslationY + delta.y) * dismissDirection
+                                    dismissTranslationY = outwardDistance.coerceAtLeast(0f) * dismissDirection
                                     val dragProgress = (abs(dismissTranslationY) / (containerHeightPx * 0.48f))
                                         .coerceIn(0f, 1f)
                                     onDragDismissProgress(dragProgress)
@@ -15993,7 +15997,9 @@ internal fun ZoomableFullscreenImage(
                                     continue
                                 }
 
-                                if (gestureScale > 1.01f) {
+                                if (gestureScale > 1.01f ||
+                                    (abs(totalDrag.y) > touchSlop &&
+                                        abs(totalDrag.y) >= abs(totalDrag.x))) {
                                     if (!panningZoomed && hypot(totalDrag.x, totalDrag.y) > touchSlop) {
                                         panningZoomed = true
                                     }
@@ -16012,40 +16018,21 @@ internal fun ZoomableFullscreenImage(
                                         gesturePanOffsetY = cy
                                         panOffsetX = gesturePanOffsetX
                                         panOffsetY = gesturePanOffsetY
-                                        updatePagerScrollBlock(gestureScale)
                                         change.consume()
                                     }
-                                } else {
-                                    onBlockPagerScroll(false)
                                 }
                             }
                         }
 
                         gestureScale = latestScaleState.value
                         val dismissDistance = dismissTranslationY + dismissSnapAnim.value
-                        if (dismissing || dismissDistance != 0f) {
+                        if (dismissing) {
                             val velocity = velocityTracker.calculateVelocity()
                             if (
-                                abs(dismissDistance) > dismissReleaseThresholdPx ||
-                                abs(velocity.y) > 850f
+                                dismissDistance * dismissDirection > dismissReleaseThresholdPx ||
+                                velocity.y * dismissDirection > 850f
                             ) {
-                                val handoffScale = latestScaleState.value
-                                val handoffLayout = layoutFor(handoffScale)
-                                val handoffProgress = (abs(dismissDistance) / (containerHeightPx * 0.48f))
-                                    .coerceIn(0f, 1f)
-                                val handoffDragScale =
-                                    1f - 0.16f * FastOutSlowInEasing.transform(handoffProgress)
-                                val handoffWidth = handoffLayout.fitWidthPx * handoffScale * handoffDragScale
-                                val handoffHeight = handoffLayout.fitHeightPx * handoffScale * handoffDragScale
-                                val handoffCenterX = containerWidthPx / 2f + latestPanOffsetXState.value
-                                val handoffCenterY = containerHeightPx / 2f + latestPanOffsetYState.value +
-                                    dismissDistance
-                                val handoffBounds = Rect(
-                                    left = handoffCenterX - handoffWidth / 2f,
-                                    top = handoffCenterY - handoffHeight / 2f,
-                                    right = handoffCenterX + handoffWidth / 2f,
-                                    bottom = handoffCenterY + handoffHeight / 2f,
-                                )
+                                val handoffBounds = readDisplayedBounds()
                                 // Keep the dragged pose while the album prepares
                                 // its target. The outer morph takes over atomically.
                                 onDismissFromBounds(handoffBounds)
@@ -16066,8 +16053,7 @@ internal fun ZoomableFullscreenImage(
 
                         gestureScale = latestScaleState.value
                         gesturePanOffsetX = latestPanOffsetXState.value
-                        gesturePanOffsetY = latestPanOffsetYState.value
-                        updatePagerScrollBlock(gestureScale)
+                        gesturePanOffsetY = panOffsetY
                         if (panningZoomed && gestureScale > 1.01f) {
                             val velocity = velocityTracker.calculateVelocity()
                             val layout = layoutFor(gestureScale)
@@ -16098,7 +16084,6 @@ internal fun ZoomableFullscreenImage(
                                         ) { panOffsetY = it }
                                     }
                                 }
-                                updatePagerScrollBlock(gestureScale)
                             }
                         }
                     }
@@ -16127,7 +16112,6 @@ internal fun ZoomableFullscreenImage(
                                         animationSpec = tween(180),
                                     ) { value, _ ->
                                         scale = value
-                                        updatePagerScrollBlock(value)
                                     }
                                     zoomAnimationJob = null
                                 }
@@ -16135,7 +16119,7 @@ internal fun ZoomableFullscreenImage(
                                 panOffsetY = 0f
                             } else {
                                 val startPanX = latestPanOffsetXState.value
-                                val startPanY = latestPanOffsetYState.value
+                                val startPanY = panOffsetY
                                 val focusX = tapPosition.x - containerWidthPx / 2f
                                 val focusY = tapPosition.y - containerHeightPx / 2f
                                 zoomAnimationJob = scope.launch {
@@ -16151,7 +16135,6 @@ internal fun ZoomableFullscreenImage(
                                             layoutFor(value),
                                         )
                                         scale = value
-                                        updatePagerScrollBlock(value)
                                         panOffsetX = x
                                         panOffsetY = y
                                     }
@@ -16175,13 +16158,12 @@ internal fun ZoomableFullscreenImage(
             val dismissOffsetY = dismissTranslationY + dismissSnapAnim.value
             val dismissProgress = (abs(dismissOffsetY) / (containerHeightPx * 0.48f)).coerceIn(0f, 1f)
             val dragScale = 1f - 0.16f * FastOutSlowInEasing.transform(dismissProgress)
-            val dismissAlpha = (1f - dismissProgress * 0.18f).coerceIn(0.82f, 1f)
             val currentScale = scale
             val imageLayout = layoutFor(currentScale)
             val displayedWidth = imageLayout.fitWidthPx * currentScale
-            val displayedHeight = imageLayout.fitHeightPx * currentScale
+            val displayedHeight = imageLayout.fitHeightPx * currentScale * dragScale
             val imageCenterX = containerWidthPx / 2f + panOffsetX
-            val imageCenterY = containerHeightPx / 2f + panOffsetY + dismissOffsetY
+            val imageCenterY = containerHeightPx / 2f + translatedY(dismissOffsetY, dragScale)
             val iconSizePx = with(density) { 16.dp.toPx() }
             val iconMarginPx = with(density) { 8.dp.toPx() }
             val imageLeft = imageCenterX - displayedWidth / 2f
@@ -16198,8 +16180,7 @@ internal fun ZoomableFullscreenImage(
                     scaleX = if (imageTransitionRunning) 1f else currentScale * dragScale
                     scaleY = if (imageTransitionRunning) 1f else currentScale * dragScale
                     translationX = if (imageTransitionRunning) 0f else panOffsetX
-                    translationY = if (imageTransitionRunning) 0f else panOffsetY + dismissOffsetY
-                    alpha = if (imageTransitionRunning) 1f else dismissAlpha
+                    translationY = if (imageTransitionRunning) 0f else translatedY(dismissOffsetY, dragScale)
                 }
             Box(modifier = imageModifier) {
                 if (resolvedImage.isGif) {
@@ -16223,7 +16204,13 @@ internal fun ZoomableFullscreenImage(
                                     ?: layoutFor(1f).fitHeightPx).toDp()
                             },
                         ),
-                        alignment = if (openingLongImageProgress != null) Alignment.TopCenter else Alignment.Center,
+                        alignment = if (longImageReturnProgress != null) {
+                            val startBias = if (imageLayout.maxPanY > 0f) {
+                                (-panOffsetY / imageLayout.maxPanY).coerceIn(-1f, 1f)
+                            } else 0f
+                            val endBias = if (returnThumbnailTopAligned) -1f else 0f
+                            BiasAlignment(0f, lerp(startBias, endBias, longImageReturnProgress))
+                        } else if (openingLongImageProgress != null) Alignment.TopCenter else Alignment.Center,
                         contentScale = if (loadedBitmap === fullscreenBitmap && openingLongImageProgress == null) {
                             ContentScale.Fit
                         } else ContentScale.Crop,
@@ -20561,6 +20548,107 @@ private fun CommentComposerDialog(
 }
 
 private const val ComposeWeiboMaxTextLength = 2000
+@Composable
+private fun ComposePhotoGrid(photos: List<Uri>, submitting: Boolean, onChange: (List<Uri>) -> Unit) {
+    val current by rememberUpdatedState(photos)
+    val update by rememberUpdatedState(onChange)
+    val removing = remember { mutableStateMapOf<Uri, Int>() }
+    var dragged by remember { mutableStateOf<Uri?>(null) }
+    var dragPosition by remember { mutableStateOf(Offset.Zero) }
+    val haptics = LocalHapticFeedback.current
+    if (photos.isEmpty() && removing.isEmpty()) return
+
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val columns = ((maxWidth + 8.dp) / 80.dp).toInt().coerceAtLeast(1)
+        val step = with(LocalDensity.current) { 80.dp.toPx() }
+        fun origin(index: Int) = Offset(index % columns * step, index / columns * step)
+        fun slot(point: Offset): Int? {
+            if (point.x < 0 || point.y < 0) return null
+            val column = (point.x / step).toInt()
+            val index = (point.y / step).toInt() * columns + column
+            return index.takeIf { column < columns && it in current.indices }
+        }
+        val rows = (photos.size + columns - 1) / columns
+        val height by animateDpAsState(
+            if (rows == 0) 0.dp else (rows * 80 - 8).dp,
+            tween(220), label = "photo-grid-height",
+        )
+        Box(Modifier.fillMaxWidth().height(height)
+            .pointerInput(columns, step, submitting, photos.size) {
+                if (submitting || current.size < 2) return@pointerInput
+                detectDragGesturesAfterLongPress(
+                    onDragStart = { point ->
+                        slot(point)?.let { index ->
+                            dragPosition = origin(index)
+                            dragged = current[index]
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        }
+                    },
+                    onDragCancel = { dragged = null },
+                    onDragEnd = { dragged = null },
+                ) { change, delta ->
+                    val photo = dragged ?: return@detectDragGesturesAfterLongPress
+                    change.consume()
+                    dragPosition += delta
+                    val to = slot(dragPosition + Offset(step / 2, step / 2))
+                    val from = current.indexOf(photo)
+                    if (to != null && from >= 0 && from != to) {
+                        update(current.toMutableList().apply { add(to, removeAt(from)) })
+                    }
+                }
+            },
+        ) {
+            (photos + removing.keys).distinct().forEach { uri ->
+                key(uri) {
+                    val index = photos.indexOf(uri)
+                    val deleted = index < 0
+                    val moving = dragged == uri
+                    val target = origin(if (deleted) removing.getValue(uri) else index)
+                    val position = remember { Animatable(target, Offset.VectorConverter) }
+                    val scale by animateFloatAsState(
+                        when { deleted -> 0.65f; moving -> 1.08f; else -> 1f },
+                        tween(150), label = "photo-scale",
+                    )
+                    val opacity by animateFloatAsState(if (deleted) 0f else 1f, tween(150), label = "photo-opacity")
+                    LaunchedEffect(moving, target) {
+                        if (moving) {
+                            snapshotFlow { dragPosition }.collect { position.snapTo(it) }
+                        } else {
+                            position.animateTo(target, tween(190, easing = FastOutSlowInEasing))
+                        }
+                    }
+                    LaunchedEffect(deleted) {
+                        if (deleted) delay(170)
+                        removing.remove(uri)
+                    }
+                    Box(Modifier.zIndex(if (moving) 2f else if (deleted) 1f else 0f)
+                        .graphicsLayer {
+                            val offset = if (moving) dragPosition else position.value
+                            translationX = offset.x
+                            translationY = offset.y
+                            scaleX = scale
+                            scaleY = scale
+                            alpha = opacity
+                        },
+                    ) {
+                        LocalUriThumbnail(uri, Modifier.size(72.dp).clip(RoundedCornerShape(8.dp)))
+                        Box(
+                            Modifier.align(Alignment.TopEnd).offset(x = 4.dp, y = (-4).dp)
+                                .size(18.dp).clip(CircleShape).background(Color.Black.copy(alpha = 0.55f))
+                                .clickable(enabled = !deleted && !submitting && dragged == null) {
+                                    removing[uri] = index
+                                    update(current - uri)
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text("×", color = Color.White, fontSize = 12.sp, lineHeight = 12.sp)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 private const val ComposeWeiboMaxPhotos = 18
 
 @Composable
@@ -20681,13 +20769,21 @@ private fun ComposeWeiboScreen(
     val allEntries = remember(emoticonMap) {
         emoticonMap.entries.sortedBy { it.key }.map { it.key to it.value }
     }
-    val photoPickerLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.GetMultipleContents(),
-    ) { uris ->
-        if (uris.isEmpty()) return@rememberLauncherForActivityResult
-        val merged = (selectedPhotoUris + uris).distinctBy { it.toString() }
+    val remainingPhotos = ComposeWeiboMaxPhotos - selectedPhotoUris.size
+    val pickerContext = LocalContext.current
+    fun addPhotos(uris: List<Uri>) {
+        val merged = (selectedPhotoUris + uris).distinct()
+        if (merged.size > ComposeWeiboMaxPhotos) {
+            Toast.makeText(pickerContext, "最多选择 18 张图片", Toast.LENGTH_SHORT).show()
+        }
         selectedPhotoUris = merged.take(ComposeWeiboMaxPhotos)
     }
+    val singlePhotoPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) {
+        if (it != null) addPhotos(listOf(it))
+    }
+    val photoPickerLauncher = rememberLauncherForActivityResult(
+        remember(remainingPhotos) { ActivityResultContracts.PickMultipleVisualMedia(remainingPhotos.coerceAtLeast(2)) },
+    ) { addPhotos(it) }
     val mentionCursor = min(text.selection.start, text.selection.end)
     val activeMentionQuery = extractActiveMentionQuery(text.text, mentionCursor)
     val displayedMentionSuggestions = remember(
@@ -20824,7 +20920,7 @@ private fun ComposeWeiboScreen(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Row(
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1f).alignByBaseline(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
@@ -20883,6 +20979,7 @@ private fun ComposeWeiboScreen(
                 }
                 Box(
                     modifier = Modifier
+                        .alignByBaseline()
                         .clip(RoundedCornerShape(8.dp))
                         .clickable(
                             enabled = canSubmit,
@@ -20982,43 +21079,7 @@ private fun ComposeWeiboScreen(
                     )
                 }
 
-                if (selectedPhotoUris.isNotEmpty()) {
-                    FlowRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        selectedPhotoUris.forEach { uri ->
-                            Box {
-                                LocalUriThumbnail(
-                                    uri = uri,
-                                    modifier = Modifier
-                                        .size(72.dp)
-                                        .clip(RoundedCornerShape(8.dp)),
-                                )
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.TopEnd)
-                                        .offset(x = 4.dp, y = (-4).dp)
-                                        .size(18.dp)
-                                        .clip(CircleShape)
-                                        .background(Color.Black.copy(alpha = 0.55f))
-                                        .clickable {
-                                            selectedPhotoUris = selectedPhotoUris.filterNot { it == uri }
-                                        },
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Text(
-                                        text = "×",
-                                        color = Color.White,
-                                        fontSize = 12.sp,
-                                        lineHeight = 12.sp,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
+                ComposePhotoGrid(selectedPhotoUris, submitting) { selectedPhotoUris = it }
             }
 
             Row(
@@ -21047,7 +21108,12 @@ private fun ComposeWeiboScreen(
                     iconRes = R.drawable.ic_comment_photo,
                     onClick = {
                         emoticonPanelVisible = false
-                        photoPickerLauncher.launch("image/*")
+                        val request = PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                        when (remainingPhotos) {
+                            0 -> Toast.makeText(pickerContext, "最多选择 18 张图片", Toast.LENGTH_SHORT).show()
+                            1 -> singlePhotoPicker.launch(request)
+                            else -> photoPickerLauncher.launch(request)
+                        }
                     },
                     contentDescription = "照片",
                     tint = toolbarMutedColor,

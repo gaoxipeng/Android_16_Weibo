@@ -80,7 +80,7 @@ data class FeedPoll(
 
 @Immutable
 data class FeedPollOption(val text: String, val count: Long? = null, val selected: Boolean = false, val id: String? = null,
-    val countText: String? = null)
+    val countText: String? = null, val imageUrl: String? = null, val isAnswer: Boolean = false)
 
 @Immutable
 data class FeedImage(

@@ -874,7 +874,7 @@ class WeiboWebSession(context: Context) {
             }
         }
         val params = linkedMapOf(
-            "content" to text,
+            "content" to text.ifBlank { "分享图片" },
             "visible" to visibility.apiValue.toString(),
             "st" to xsrf,
             "_spr" to "screen:412x915",

@@ -28,14 +28,18 @@ internal fun parseFeedPoll(status: JSONObject, links: List<FeedUrlEntity>): Feed
     val parsedOptions = buildList {
         if (options != null) for (index in 0 until options.length()) {
             val option = options.optJSONObject(index)
+            val picture = option?.label("pic", "pic_url", "image_url")
+                ?.let { if (it.startsWith("//")) "https:$it" else it }
+                ?.takeIf { it.startsWith("https://") || it.startsWith("http://") }
             val text = option?.label("text", "title", "content", "option", "name")
                 ?: options.optString(index).takeIf { option == null && it.isNotBlank() }
-                ?: continue
+                ?: picture?.let { "" } ?: continue
             add(FeedPollOption(text.replace(Regex("<[^>]+>"), ""),
                 option?.count("part_num", "vote_count", "count", "num"),
                 option?.optBoolean("selected", false) == true || option?.optInt("selected", 0) == 1 || option?.optInt("is_voted", 0) == 1,
                 option?.label("id", "option_id"),
-                option?.label("part_num", "vote_count", "count", "num")))
+                option?.label("part_num", "vote_count", "count", "num"), picture,
+                isAnswer = option?.optInt("is_answer", 0) == 1 || option?.optBoolean("is_answer", false) == true))
         }
     }
     val title = data.label("title", "vote_title", "question", "page_title", "content")
@@ -73,3 +77,21 @@ internal fun parseVotePageBootstrap(html: String): JSONObject {
 internal fun pollFromVoteInfo(info: JSONObject): FeedPoll = requireNotNull(parseFeedPoll(
     JSONObject().put("vote_info", info), emptyList(),
 ))
+
+internal fun pollVoteShares(options: List<FeedPollOption>): List<Double>? {
+    val counts = options.map { option ->
+        option.count?.toDouble() ?: run {
+            val label = option.countText?.removeSuffix("票")?.replace(",", "")?.trim() ?: return null
+            val multiplier = when (label.lastOrNull()) {
+                '万' -> 10000.0
+                '亿' -> 100000000.0
+                else -> 1.0
+            }
+            val value = label.removeSuffix("万").removeSuffix("亿").toDoubleOrNull() ?: return null
+            if (!value.isFinite() || value < 0) return null
+            value * multiplier
+        }
+    }
+    val sum = counts.sum()
+    return counts.map { if (sum > 0) it / sum else 0.0 }
+}
