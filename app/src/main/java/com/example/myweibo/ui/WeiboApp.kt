@@ -41,11 +41,15 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.PredictiveBackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.animateBounds
+import androidx.compose.animation.animateContentSize
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.LookaheadScope
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.shrinkHorizontally
-import androidx.compose.animation.animateBounds
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.fadeIn
@@ -120,7 +124,6 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.IntrinsicSize
-import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -269,8 +272,6 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.layout.Layout
-import androidx.compose.ui.layout.LookaheadScope
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.layout.boundsInRoot
@@ -310,7 +311,6 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.TextRange
@@ -329,7 +329,6 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.compose.animation.core.VectorConverter
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
-import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
@@ -1988,6 +1987,7 @@ private class VideoControlState(initiallyVisible: Boolean) {
 }
 
 private class VideoPlaybackCoordinator {
+    val inlineDurations = mutableMapOf<String, Long>()
     val inlineVideoDimensions = mutableMapOf<String, Pair<Int, Int>>()
     var activeKey by mutableStateOf<String?>(null)
     var fullscreenKey by mutableStateOf<String?>(null)
@@ -14898,7 +14898,8 @@ private fun MediaStrip(
                                     ((width * layout.widthFraction) / layout.aspectRatio)
                                         .roundToInt()
                                 } ?: 0
-                                val gridCount = videoMedias.size - if (activeIndex != null) 1 else 0
+                                // Reserve the original slot of the expanded video.
+                                val gridCount = videoMedias.size
                                 val columns = when (gridCount) {
                                     1 -> 1
                                     2 -> 2
@@ -14937,13 +14938,12 @@ private fun MediaStrip(
                                     layoutWidth,
                                     layoutHeight,
                                 ) {
-                                    var gridIndex = 0
                                     placeables.forEachIndexed { index, placeable ->
                                         if (index == activeIndex) {
                                             placeable.placeRelative(0, 0)
                                         } else {
-                                            val row = gridIndex / columns
-                                            val column = gridIndex % columns
+                                            val row = index / columns
+                                            val column = index % columns
                                             val top = if (activeIndex != null) {
                                                 activeHeight + gapPx + row * (cellWidth + gapPx)
                                             } else {
@@ -14953,7 +14953,6 @@ private fun MediaStrip(
                                                 column * (cellWidth + gapPx),
                                                 top,
                                             )
-                                            gridIndex++
                                         }
                                     }
                                 }
@@ -16883,7 +16882,7 @@ private fun InlineVideoPlayer(
         videoPeekController.enterFullscreen()
     }
 
-    val cornerRadius = if (gridCell) 4.dp else 8.dp
+    val cornerRadius = 4.dp
     val playButtonSize = if (gridCell) 44.dp else 65.dp
     val playIconSize = if (gridCell) 36.dp else 60.dp
 
@@ -17026,11 +17025,6 @@ private fun InlineVideoPlayer(
                 media = media,
                 playbackOwnerId = playbackOwnerId,
                 isFullscreen = false,
-                videoResizeMode = if (gridCell) {
-                    androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-                } else {
-                    androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT
-                },
                 initialControlsVisible = false,
                 externalInlineGestures = true,
                 onAspectRatio = { width, height ->
@@ -17132,6 +17126,17 @@ private fun InlineVideoPlayer(
                     .fillMaxSize()
                     .background(Color.Black),
             )
+        }
+        if (gridCell && !showInlineVideoSurface && !suppressPausedCover && !media.isLiveBroadcast()) {
+            val accent = MaterialTheme.colorScheme.primary
+            val duration = videoCoordinator.inlineDurations[playbackKey] ?: videoDurationMs(media) ?: 0L
+            val saved = videoCoordinator.positions[playbackKey] ?: 0L
+            if (saved in 1L until duration) {
+                Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(2.dp)
+                    .background(Color.Black.copy(alpha = 0.32f))) {
+                    Box(Modifier.fillMaxHeight().fillMaxWidth(saved.toFloat() / duration).background(accent))
+                }
+            }
         }
         }
         if (onDetailClick != null && !gridCell) {
@@ -18404,6 +18409,9 @@ private fun WeiboVideoSurface(
                 positionMs = player.currentPosition.coerceAtLeast(0L)
                 videoCoordinator.rememberPosition(playbackKey, positionMs)
                 durationMs = player.duration.takeIf { it > 0 } ?: durationMs
+                if (!isLiveBroadcast && durationMs > 0 && videoCoordinator.inlineDurations[playbackKey] != durationMs) {
+                    videoCoordinator.inlineDurations[playbackKey] = durationMs
+                }
                 isPlaying = player.isPlaying
             }
             if (player.isPlaying && !isScrubbing) {
