@@ -1,6 +1,14 @@
 package com.example.myweibo.data
 
 object MediaUrlResolver {
+    private const val QUOTED_OWNER_SEPARATOR = ":quoted:"
+
+    fun quotedOwner(hostId: String, originalId: String): String =
+        hostId + QUOTED_OWNER_SEPARATOR + originalId
+
+    fun sourceStatusId(owner: String): String =
+        owner.substringAfterLast(QUOTED_OWNER_SEPARATOR).trim()
+
     private const val PLAYBACK_URL_EXPIRY_SKEW_MS = 60_000L
 
     fun playbackUrlCandidates(url: String): List<String> =

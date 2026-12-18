@@ -12,6 +12,15 @@ import org.junit.Test
 
 class MediaUrlResolverTest {
     @Test
+    fun quotedPlaybackUsesOriginalStatusWithoutSharingCardOwnership() {
+        val owner = MediaUrlResolver.quotedOwner("100", "200")
+        assertEquals("100:quoted:200", owner)
+        assertEquals("200", MediaUrlResolver.sourceStatusId(owner))
+        assertEquals("200", MediaUrlResolver.sourceStatusId("200"))
+        assertFalse(owner == MediaUrlResolver.quotedOwner("300", "200"))
+    }
+
+    @Test
     fun canonicalLivePhotoPlaybackUrlPrefersHttpsAndPreservesQuery() {
         val http = "http://motion.example.test/live.mp4?Expires=1700000000&variant=a%2Fb"
         val https = "https://motion.example.test/live.mp4?Expires=1700000000&variant=a%2Fb"

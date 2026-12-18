@@ -2445,8 +2445,11 @@ private class VideoPlaybackCoordinator {
     fun retargetPlaybackKey(fromKey: String, toKey: String) {
         if (fromKey == toKey || toKey.isBlank()) return
         resolvePosition(fromKey)?.let { rememberPosition(toKey, it) }
-        fun retarget(current: String?): String? =
-            if (current != null && matchesPlaybackKey(current, fromKey)) toKey else current
+        fun retarget(current: String?): String? {
+            if (current == null || !matchesPlaybackKey(current, fromKey)) return current
+            // The user may have switched from a repost to the original while fetching.
+            return current.substringBefore('|') + "|" + mediaPartFromPlaybackKey(toKey)
+        }
         activeKey = retarget(activeKey)
         fullscreenKey = retarget(fullscreenKey)
         peekPlaybackKey = retarget(peekPlaybackKey)
@@ -4202,7 +4205,7 @@ private fun feedItemPlaybackOwnerId(item: FeedItem): String =
     item.statusId.ifBlank { item.id }
 
 private fun quotedPlaybackOwnerId(item: FeedItem): String =
-    "${feedItemPlaybackOwnerId(item)}:quoted:${item.retweetedStatus?.statusId.orEmpty()}"
+    MediaUrlResolver.quotedOwner(feedItemPlaybackOwnerId(item), item.retweetedStatus?.let(::feedItemPlaybackOwnerId).orEmpty())
 
 private fun feedItemInlinePlaybackKeys(item: FeedItem): Set<String> {
     val keys = mutableSetOf<String>()
@@ -6781,7 +6784,8 @@ fun WeiboApp() {
     }
 
     fun refreshStaleVideoMedia(media: FeedMedia, playbackOwnerId: String) {
-        val statusId = playbackOwnerId.trim()
+        // Fetch the original post, but keep output and resume state on the tapped card.
+        val statusId = MediaUrlResolver.sourceStatusId(playbackOwnerId)
         if (statusId.isBlank() || statusId in videoMediaRefreshInFlight) return
         videoMediaRefreshInFlight = videoMediaRefreshInFlight + statusId
         scope.launch {
@@ -6790,8 +6794,8 @@ fun WeiboApp() {
                 val freshMedia = MediaUrlResolver.pickRefreshedMedia(media, detail) ?: return@launch
                 if (!MediaUrlResolver.mediaPlaybackUrlsChanged(media, freshMedia)) return@launch
 
-                val oldKey = videoPlaybackKey(media, statusId)
-                val newKey = videoPlaybackKey(freshMedia, statusId)
+                val oldKey = videoPlaybackKey(media, playbackOwnerId)
+                val newKey = videoPlaybackKey(freshMedia, playbackOwnerId)
                 videoPlaybackCoordinator.retargetPlaybackKey(oldKey, newKey)
 
                 val existing = findFeedItemByStatusId(statusId) ?: detail
@@ -6802,7 +6806,7 @@ fun WeiboApp() {
                 )
 
                 mediaPreview = mediaPreview?.let { preview ->
-                    if (preview.playbackOwnerId == statusId && sameStaleVideoIdentity(preview.media, media)) {
+                    if (MediaUrlResolver.sourceStatusId(preview.playbackOwnerId) == statusId && sameStaleVideoIdentity(preview.media, media)) {
                         preview.copy(media = freshMedia)
                     } else {
                         preview
@@ -6810,7 +6814,7 @@ fun WeiboApp() {
                 }
 
                 videoPeekController.activeRequest = videoPeekController.activeRequest?.let { request ->
-                    if (request.playbackOwnerId == statusId && sameStaleVideoIdentity(request.media, media)) {
+                    if (MediaUrlResolver.sourceStatusId(request.playbackOwnerId) == statusId && sameStaleVideoIdentity(request.media, media)) {
                         request.copy(media = freshMedia)
                     } else {
                         request
@@ -18247,7 +18251,8 @@ private fun WeiboVideoSurface(
                     videoCoordinator.releaseSharedPlayer(playbackKey, player)
                     player.pause()
                     player.playWhenReady = false
-                    if (trackViewportPause && videoCoordinator.isPlaybackKeyActive(playbackKey)) {
+                    if (trackViewportPause && videoCoordinator.isPlaybackKeyActive(playbackKey) &&
+                        videoCandidates.getOrNull(videoIndex) == videoUrl) {
                         videoCoordinator.activeKey = null
                     }
                     if (playerCache[videoUrl] === player) {
@@ -30760,7 +30765,12 @@ private fun weiboDataSourceFactory(
 }
 
 private fun videoUrlCandidates(url: String): List<String> {
-    return MediaUrlResolver.playbackUrlCandidates(url)
+    return MediaUrlResolver.playbackUrlCandidates(url).filter { candidate ->
+        !candidate.startsWith("http://", ignoreCase = true) ||
+            android.net.Uri.parse(candidate).host?.let { host ->
+                android.security.NetworkSecurityPolicy.getInstance().isCleartextTrafficPermitted(host)
+            } == true
+    }
 }
 
 private fun formatVideoTime(ms: Long): String {
