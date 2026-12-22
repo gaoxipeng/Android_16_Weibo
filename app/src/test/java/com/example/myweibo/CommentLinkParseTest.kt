@@ -6,6 +6,29 @@ import org.junit.Test
 
 class CommentLinkParseTest {
     @Test
+    fun bareRegionSourceIsDistinctFromClientName() {
+        val comments = WeiboJsonParser.parseComments("""
+            {"data":[{"idstr":"1","source":"浙江","comments":[{"idstr":"2","source":"贵州"}]},
+                     {"idstr":"3","source":"微博网页版"},{"idstr":"4","source":"美国"}]}
+        """)
+        assertEquals("浙江", comments.first().ipLocation)
+        assertEquals("贵州", comments.first().comments.single().ipLocation)
+        assertEquals(null, comments[1].ipLocation)
+        assertEquals("美国", comments[2].ipLocation)
+    }
+
+    @Test
+    fun commentAndRepliesPreferCommentRegionThenAccountIp() {
+        val comment = WeiboJsonParser.parseComments("""
+            {"data":[{"idstr":"1","text":"评论","source":"微博网页版 · 来自 广东",
+              "user":{"idstr":"2","ip_location":"IP属地：四川"},
+              "comments":[{"idstr":"3","text":"回复","user":{"idstr":"4","ip_location":"IP属地：浙江"}}]}]}
+        """).single()
+        assertEquals("广东", comment.ipLocation)
+        assertEquals("浙江", comment.comments.single().ipLocation)
+    }
+
+    @Test
     fun commentRegionDoesNotUseSelfReportedProfileLocation() {
         val comments = WeiboJsonParser.parseComments("""
             {"data":[

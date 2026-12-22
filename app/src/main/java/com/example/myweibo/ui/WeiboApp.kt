@@ -2783,16 +2783,16 @@ private val LocalUiMessenger = staticCompositionLocalOf<(String, String) -> Unit
 private class PollUiController(val session: WeiboWebSession) {
     val polls = mutableStateMapOf<String, com.example.myweibo.data.FeedPoll>()
     val busy = mutableStateMapOf<String, Boolean>()
-    val errors = mutableStateMapOf<String, String>()
+    val unavailable = mutableStateMapOf<String, Boolean>()
     suspend fun refresh(id: String) {
         if (busy[id] == true) return
         busy[id] = true
         try {
             polls[id] = session.loadVotePoll(id)
-            errors.remove(id)
+            unavailable.remove(id)
         } catch (cancelled: CancellationException) { throw cancelled
         } catch (error: Exception) {
-            errors[id] = error.message ?: "投票状态刷新失败"
+            unavailable[id] = true
         } finally { busy[id] = false }
     }
 }
@@ -9368,17 +9368,19 @@ fun WeiboApp() {
                                 activeAccountId = activeAccountId,
                                 onSwitchAccount = ::switchStoredAccount,
                                 onDeleteAccount = ::deleteStoredAccount,
-                                onPrepareAddAccount = { session.prepareAddAccount() },
-                                onPersistLoginSession = { persistLoginSession(makeActive = true) },
+                                onAccountLogin = { awaitLogin ->
+                                    try {
+                                        session.addAccount(accountStore, awaitLogin)
+                                    } finally {
+                                        reloadStoredAccounts()
+                                        hasLoginCookie = session.hasLoginCookie()
+                                        mineHasLoginCookie = hasLoginCookie
+                                    }
+                                },
                                 onReturnToFeed = {
                                     selectedTab = MainTab.Feed
-                                    scope.launch {
-                                        session.resumeAfterAccountLogin()
-                                        persistLoginSession(makeActive = true)
-                                        reloadStoredAccounts()
-                                        session.openWeiboHome()
-                                        refreshTimeline()
-                                    }
+                                    refreshTimeline(retainPreviousHead = false)
+                                    refreshMineProfile()
                                 },
                                 pendingOpenAccountLogin = pendingOpenAccountLogin,
                                 onPendingOpenAccountLoginConsumed = { pendingOpenAccountLogin = false },
@@ -12206,7 +12208,7 @@ private fun FeedPollCard(item: FeedItem, onUrlEntityClick: ((FeedUrlEntity) -> U
         scope.launch {
             try {
                 controller.polls[voteId] = controller.session.submitPoll(voteId, ids, cancel)
-                controller.errors.remove(voteId)
+                controller.unavailable.remove(voteId)
                 draftIds = emptyList()
                 messenger(if (cancel) "已取消投票" else "投票成功", "")
             } catch (cancelled: CancellationException) { throw cancelled
@@ -12218,7 +12220,10 @@ private fun FeedPollCard(item: FeedItem, onUrlEntityClick: ((FeedUrlEntity) -> U
         }
     }
     val context = LocalContext.current
-    val url = poll.url ?: WeiboStatusActions.weiboUrl(item)
+    val unavailable = voteId != null && controller?.unavailable?.get(voteId) == true
+    val url = if (unavailable && voteId.matches(Regex("[A-Za-z0-9_-]+")))
+        "https://vote.weibo.com/h5/index/index?vote_id=$voteId"
+    else poll.url ?: WeiboStatusActions.weiboUrl(item)
     Column(
         modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
             .background(MaterialTheme.colorScheme.background).padding(8.dp),
@@ -12332,16 +12337,16 @@ private fun FeedPollCard(item: FeedItem, onUrlEntityClick: ((FeedUrlEntity) -> U
         }
         val summary = listOfNotNull(poll.participantCount?.let { "${it}人参与" }, deadline).joinToString("  ")
         if (summary.isNotEmpty()) Text(summary, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        voteId?.let { controller?.errors?.get(it) }?.let { message ->
-            Text(message, color = MaterialTheme.colorScheme.error, fontSize = 12.sp,
-                modifier = Modifier.clickable { voteId?.let { scope.launch { controller?.refresh(it) } } })
+        if (unavailable && !busy && !poll.isEnded) {
+            Text("重新获取投票状态", color = tint, fontSize = 12.sp,
+                modifier = Modifier.clickable { scope.launch { controller?.refresh(voteId) } })
         }
         if (!poll.hasVoted && poll.maximum > 1 && !poll.isEnded) {
             TextButton(onClick = { execute(false, draftIds) }, enabled = fresh && !busy && draftIds.size in poll.minimum..poll.maximum) {
                 Text("投票（${draftIds.size}）")
             }
         }
-        if (poll.options.isEmpty()) Text("进入投票页查看选项和结果", fontSize = 12.sp,
+        if (poll.options.isEmpty() || (unavailable && !poll.isEnded)) Text("进入投票页查看选项和结果", fontSize = 12.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.clickable(enabled = url != null) {
                 url?.let { target ->
@@ -22172,7 +22177,7 @@ private fun CommentRow(
                 Text(
                     text = listOfNotNull(
                         formatWeiboTime(comment.createdAt),
-                        comment.ipLocation?.let { "来自$it" },
+                        comment.ipLocation,
                         if (LocalShowCommentLikeCount.current) "\u8D5E ${comment.likesCount}" else null,
                     ).joinToString("  "),
                     style = MaterialTheme.typography.bodySmall,
@@ -24526,8 +24531,7 @@ private fun MineScreen(
     activeAccountId: String? = null,
     onSwitchAccount: (String) -> Unit = {},
     onDeleteAccount: (String) -> Unit = {},
-    onPrepareAddAccount: suspend () -> Unit = {},
-    onPersistLoginSession: suspend () -> Unit = {},
+    onAccountLogin: suspend (suspend (CookieManager, String?) -> Boolean) -> Boolean = { false },
     onReturnToFeed: () -> Unit = {},
     pendingOpenAccountLogin: Boolean = false,
     onPendingOpenAccountLoginConsumed: () -> Unit = {},
@@ -24655,12 +24659,9 @@ private fun MineScreen(
     LaunchedEffect(pendingOpenAccountLogin) {
         if (!pendingOpenAccountLogin) return@LaunchedEffect
         onPendingOpenAccountLoginConsumed()
-        coroutineScope.launch {
-            onPrepareAddAccount()
-            onSettingsOpened()
-            showSettings = true
-            showAccountManagement = true
-        }
+        onSettingsOpened()
+        showSettings = true
+        showAccountManagement = true
     }
 
     LaunchedEffect(pagerState) {
@@ -25352,69 +25353,8 @@ private fun MineScreen(
         DisposableEffect(settingsNavTransitions) {
             onDispose { settingsNavTransitions.settingsCoverProgress = 0f }
         }
-        BackHandler(enabled = showSettings) {
-            if (showAccountManagement) {
-                showAccountManagement = false
-            } else {
-                showSettings = false
-            }
-        }
-        if (showAccountManagement) {
-            val closeAccountManagement = {
-                coroutineScope.launch {
-                    if (session.hasLoginCookie()) onPersistLoginSession()
-                }
-                showAccountManagement = false
-            }
-            Dialog(
-                onDismissRequest = closeAccountManagement,
-                properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
-            ) {
-                val loginWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
-                SideEffect {
-                    loginWindow?.apply {
-                        setBackgroundDrawable(ColorDrawable(android.graphics.Color.TRANSPARENT))
-                        setDimAmount(0f)
-                        clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
-                        addFlags(WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED)
-                        // Keep legacy IME resizing for Android versions before
-                        // edge-to-edge insets handling became the default.
-                        @Suppress("DEPRECATION")
-                        val resizeMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
-                        setSoftInputMode(resizeMode)
-                    }
-                }
-                SettingsPageShell(
-                title = "\u8D26\u53F7\u7BA1\u7406",
-                onBack = closeAccountManagement,
-            ) {
-                AccountLoginPanel(
-                    session = session,
-                    autoReturnToFeedOnLogin = storedAccounts.isEmpty(),
-                    onLoginSuccess = {
-                        coroutineScope.launch {
-                            delay(150)
-                            val isFirstLogin = storedAccounts.isEmpty()
-                            if (isFirstLogin) {
-                                showAccountManagement = false
-                                showSettings = false
-                            }
-                            onReturnToFeed()
-                            onSyncEmoticons()
-                        }
-                    },
-                    onReturnToFeed = {
-                        coroutineScope.launch {
-                            onPersistLoginSession()
-                        }
-                        showAccountManagement = false
-                        showSettings = false
-                        onReturnToFeed()
-                    },
-                )
-            }
-            }
-        } else {
+        BackHandler(enabled = showSettings) { if (!showAccountManagement) showSettings = false }
+        Box(Modifier.fillMaxSize()) {
             CompositionLocalProvider(LocalHorizontalSwipeExclusionRegistry provides settingsSwipeExclusions) {
             SettingsScreen(
                 hasLoginCookie = hasLoginCookie,
@@ -25449,19 +25389,80 @@ private fun MineScreen(
                 },
                 onSwitchAccount = onSwitchAccount,
                 onDeleteAccount = onDeleteAccount,
-                onAddAccount = {
-                    coroutineScope.launch {
-                        onPrepareAddAccount()
-                        showAccountManagement = true
-                    }
-                },
+                onAddAccount = { showAccountManagement = true },
                 onSyncEmoticons = onSyncEmoticons,
             )
             }
+            if (showAccountManagement) {
+                val result = remember { kotlinx.coroutines.CompletableDeferred<Boolean>() }
+                var loginCookies by remember { mutableStateOf<CookieManager?>(null) }
+                var loginProfile by remember { mutableStateOf<String?>(null) }
+                val notify = LocalUiMessenger.current
+                LaunchedEffect(result) {
+                    try {
+                        val success = onAccountLogin { cookies, name ->
+                            loginProfile = name
+                            loginCookies = cookies
+                            val accepted = result.await()
+                            loginCookies = null
+                            // Detach the login WebView before restoring or importing cookies.
+                            withFrameNanos { }
+                            accepted
+                        }
+                        if (success) {
+                            showSettings = false
+                            onReturnToFeed()
+                            onSyncEmoticons()
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        notify("添加账号失败", "请检查网络后重试")
+                    } finally {
+                        showAccountManagement = false
+                    }
+                }
+                BackHandler { result.complete(false) }
+                val cookies = loginCookies
+                if (cookies != null) {
+                    val closeAccountManagement: () -> Unit = { result.complete(false) }
+                    Dialog(
+                        onDismissRequest = closeAccountManagement,
+                        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
+                    ) {
+                        val loginWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
+                        SideEffect {
+                            loginWindow?.apply {
+                                setBackgroundDrawable(ColorDrawable(android.graphics.Color.TRANSPARENT))
+                                setDimAmount(0f)
+                                attributes = attributes.apply { windowAnimations = R.style.WebPageWindowAnimation }
+                                clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+                                addFlags(WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED)
+                                // Keep legacy IME resizing for Android versions before
+                                // edge-to-edge insets handling became the default.
+                                @Suppress("DEPRECATION")
+                                val resizeMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+                                setSoftInputMode(resizeMode)
+                            }
+                        }
+                        SettingsPageShell(
+                            title = "账号管理",
+                            onBack = closeAccountManagement,
+                        ) {
+                            AccountLoginPanel(
+                                session = session,
+                                cookies = cookies,
+                                profileName = loginProfile,
+                                autoReturnToFeedOnLogin = storedAccounts.isEmpty(),
+                                onLoginSuccess = { result.complete(true) },
+                                onReturnToFeed = { result.complete(session.hasLoginCookie(cookies)) },
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
-
-
     if (avatarViewerOpen && avatarImage != null) {
         FullscreenImageViewer(
             images = listOf(avatarImage),
@@ -29324,6 +29325,8 @@ private fun albumDateLabel(createdAt: String?): Pair<String, String> {
 
 @Composable
 private fun AccountLoginPanel(
+    cookies: CookieManager,
+    profileName: String?,
     session: WeiboWebSession,
     autoReturnToFeedOnLogin: Boolean = false,
     onLoginSuccess: () -> Unit = {},
@@ -29362,6 +29365,8 @@ private fun AccountLoginPanel(
             }
         }
         AccountLoginWebView(
+            cookies = cookies,
+            profileName = profileName,
             session = session,
             reloadKey = loginReloadKey,
             onLoginSuccess = onLoginSuccess,
@@ -29390,6 +29395,8 @@ private fun HiddenSessionWebView(session: WeiboWebSession) {
 
 @Composable
 private fun AccountLoginWebView(
+    cookies: CookieManager,
+    profileName: String?,
     session: WeiboWebSession,
     reloadKey: Int,
     onLoginSuccess: () -> Unit = {},
@@ -29401,14 +29408,17 @@ private fun AccountLoginWebView(
     val loginUrl = "https://passport.weibo.cn/signin/login"
     val webView = remember(reloadKey) {
         WebView(context).apply {
+            if (profileName != null && androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.MULTI_PROFILE)) {
+                androidx.webkit.WebViewCompat.setProfile(this, profileName)
+            }
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
             )
             importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
             setBackgroundColor(android.graphics.Color.WHITE)
-            CookieManager.getInstance().setAcceptCookie(true)
-            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+            cookies.setAcceptCookie(true)
+            cookies.setAcceptThirdPartyCookies(this, true)
             settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
@@ -29421,7 +29431,7 @@ private fun AccountLoginWebView(
             }
             webViewClient = object : WebViewClient() {
                 private fun notifyLoginSuccessIfNeeded(host: WebView?) {
-                    if (session.hasLoginCookie() && loginSuccessNotified.compareAndSet(false, true)) {
+                    if (session.hasLoginCookie(cookies) && loginSuccessNotified.compareAndSet(false, true)) {
                         (host ?: this@apply).post { onLoginSuccessState.value() }
                     }
                 }

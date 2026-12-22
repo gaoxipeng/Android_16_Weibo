@@ -133,6 +133,7 @@ object WeiboJsonParser {
         val root = JSONObject(raw)
         val data = root.optJSONArray("data")
             ?: root.optJSONObject("data")?.optJSONArray("comments")
+            ?: root.optJSONObject("data")?.optJSONArray("data")
             ?: JSONArray()
         return buildList {
             for (index in 0 until data.length()) {
@@ -2211,17 +2212,32 @@ object WeiboJsonParser {
             lower.contains(".webp")
     }
 
+    private val commentRegions by lazy {
+        val provinces = "北京 天津 上海 重庆 河北 山西 辽宁 吉林 黑龙江 江苏 浙江 安徽 福建 江西 山东 河南 湖北 湖南 广东 海南 四川 贵州 云南 陕西 甘肃 青海 台湾 内蒙古 广西 西藏 宁夏 新疆 香港 澳门 海外".split(" ")
+        provinces.toSet() + java.util.Locale.getISOCountries().map {
+            java.util.Locale.Builder().setRegion(it).build().getDisplayCountry(java.util.Locale.CHINA)
+        }
+    }
+
     private fun parseCommentIpLocation(comment: JSONObject): String? {
         // user.location is self-reported profile information, not the IP region
         // of this comment. Never use it to manufacture a comment location.
-        val source = comment.optNullableString("source")?.let(::plainText)?.trim()
+        val user = comment.optJSONObject("user")
+        val source = (comment.optJSONObject("source")?.optNullableString("text")
+            ?: comment.optNullableString("source"))?.let(::plainText)
+        val locationPattern = Regex("""(?:来自|发布于|IP\s*属地)\s*[:：]?\s*([^\s·|]+)""", RegexOption.IGNORE_CASE)
         return sequenceOf(
             comment.optNullableString("region_name"),
             comment.optNullableString("status_region"),
             comment.optNullableString("ip_location"),
             comment.optJSONObject("region_info")?.optNullableString("region_name"),
             comment.optJSONObject("region_info")?.optNullableString("name"),
-            source?.takeIf { it.startsWith("来自") || it.startsWith("发布于") || it.startsWith("IP属地") },
+            source?.let { locationPattern.find(it)?.groupValues?.get(1) },
+            source?.trim()?.takeIf { it in commentRegions },
+            comment.optNullableString("ip_region"),
+            user?.optNullableString("ip_location"),
+            user?.optNullableString("ip_region"),
+            user?.optNullableString("region_name"),
         ).mapNotNull { raw -> normalizeUserIpLocation(raw?.let(::plainText)) }
             .firstOrNull { it !in setOf("其他", "其它", "未知", "未知地区", "暂无", "不详", "null") }
     }

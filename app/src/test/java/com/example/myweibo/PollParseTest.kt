@@ -5,6 +5,20 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PollParseTest {
+    @Test
+    fun bracketAssignmentLoadsPoll() {
+        val data = com.example.myweibo.data.parseVotePageBootstrap(
+            """<script>window['__DATA__'] = {"vote_info":{"id":"abc"}};</script>"""
+        )
+        assertEquals("abc", data.getJSONObject("vote_info").getString("id"))
+    }
+
+    @Test
+    fun missingDataDoesNotImplyExpiredLogin() {
+        val error = runCatching { com.example.myweibo.data.parseVotePageBootstrap("<html></html>") }.exceptionOrNull()
+        assertEquals("投票页暂未提供数据", error?.message)
+    }
+
     @Test fun quizAnswersAreIndependentOfTheUsersSelection() {
         val poll = com.example.myweibo.data.pollFromVoteInfo(org.json.JSONObject(
             """{"vote_type":2,"vote_list":[{"id":"a","content":"甲","is_answer":0,"selected":1},{"id":"b","content":"乙","is_answer":"1","selected":0}]}""",

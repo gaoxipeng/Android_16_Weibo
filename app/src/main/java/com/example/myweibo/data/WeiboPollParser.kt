@@ -59,10 +59,15 @@ internal fun parseFeedPoll(status: JSONObject, links: List<FeedUrlEntity>): Feed
     )
 }
 
+internal class VotePageMissingData(message: String) : IllegalStateException(message)
+
 /** Parse JSON bootstrap data without executing any page JavaScript. Never expose sk to UI/logs. */
 internal fun parseVotePageBootstrap(html: String): JSONObject {
-    val marker = Regex("""(?:window\.)?__DATA__\s*=\s*""").find(html)
-        ?: throw IllegalStateException("投票页面未返回登录数据，请重新登录后再试")
+    val marker = Regex("""(?:window\s*\[\s*["']__DATA__["']\s*]|\b__DATA__)\s*=\s*""").find(html)
+        ?: throw VotePageMissingData(
+            if (Regex("""<title>\s*登录\s*-\s*微博""", RegexOption.IGNORE_CASE).containsMatchIn(html))
+                "投票页需要登录" else "投票页暂未提供数据"
+        )
     val source = html.substring(marker.range.last + 1).trimStart()
     val value = if (source.startsWith("JSON.parse(")) {
         val serialized = org.json.JSONTokener(source.removePrefix("JSON.parse(")).nextValue() as? String

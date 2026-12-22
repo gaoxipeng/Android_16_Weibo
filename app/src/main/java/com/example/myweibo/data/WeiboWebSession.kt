@@ -81,9 +81,9 @@ class WeiboWebSession(context: Context) {
         webView.loadUrl(WEIBO_HOME)
     }
 
-    fun hasLoginCookie(): Boolean {
-        val cookie = CookieManager.getInstance().getCookie(WEIBO_HOME)
-            ?: CookieManager.getInstance().getCookie("https://www.weibo.com/")
+    fun hasLoginCookie(manager: CookieManager = CookieManager.getInstance()): Boolean {
+        val cookie = manager.getCookie(WEIBO_HOME)
+            ?: manager.getCookie("https://www.weibo.com/")
             ?: ""
         return hasAuthenticatedCookie(cookie)
     }
@@ -652,20 +652,36 @@ class WeiboWebSession(context: Context) {
         return withContext(Dispatchers.Default) { WeiboJsonParser.parseStatusDetail(raw) }
     }
 
-    private suspend fun loadVoteBootstrap(voteId: String): JSONObject {
+    private suspend fun loadVoteBootstrap(voteId: String): Pair<JSONObject, String> {
         require(voteId.matches(Regex("[A-Za-z0-9_-]+"))) { "投票 ID 无效" }
-        val html = nativeFetchAbsoluteHtml("https://vote.weibo.com/h5/index/index?vote_id=${voteId.urlEncode()}",
-            "https://vote.weibo.com/", "https://vote.weibo.com")
-        return withContext(Dispatchers.Default) { parseVotePageBootstrap(html) }
+        val url = "https://vote.weibo.com/h5/index/index?vote_id=${voteId.urlEncode()}"
+        val manager = CookieManager.getInstance()
+        val home = manager.getCookie(WEIBO_HOME).orEmpty()
+        val scoped = manager.getCookie(url).orEmpty()
+        val sessions = listOf(scoped, home).filter { cookie ->
+            hasAuthenticatedCookie(cookie) && (!hasAuthenticatedCookie(home) ||
+                extractCookieValue(cookie, "SUB") == extractCookieValue(home, "SUB"))
+        }.distinct()
+        check(sessions.isNotEmpty()) { "请先登录微博" }
+        for ((index, cookie) in sessions.withIndex()) {
+            val html = nativeFetchAbsoluteTextInternal(url, "https://vote.weibo.com/", "https://vote.weibo.com",
+                "text/html,application/xhtml+xml,*/*", DESKTOP_CHROME_USER_AGENT, cookie, false)
+            try {
+                return withContext(Dispatchers.Default) { parseVotePageBootstrap(html) } to cookie
+            } catch (error: VotePageMissingData) {
+                if (index == sessions.lastIndex) throw error
+            }
+        }
+        error("无法读取投票")
     }
 
     suspend fun loadVotePoll(voteId: String): FeedPoll = pollFromVoteInfo(
-        requireNotNull(loadVoteBootstrap(voteId).optJSONObject("vote_info")),
+        requireNotNull(loadVoteBootstrap(voteId).first.optJSONObject("vote_info")),
     )
 
     /** Called only by a user vote/cancel action; does not forward/repost or auto-retry. */
     suspend fun submitPoll(voteId: String, optionIds: List<String>, cancel: Boolean): FeedPoll {
-        val bootstrap = loadVoteBootstrap(voteId)
+        val (bootstrap, cookie) = loadVoteBootstrap(voteId)
         val info = requireNotNull(bootstrap.optJSONObject("vote_info"))
         val current = pollFromVoteInfo(info)
         check(!current.isEnded) { "投票已结束，无法更改" }
@@ -681,7 +697,6 @@ class WeiboWebSession(context: Context) {
         val params = linkedMapOf("vote_id" to voteId, "sk" to sk)
         if (!cancel) params["vote_optionids"] = optionIds.joinToString(",")
         val result = withContext(Dispatchers.IO) {
-            val cookie = mergedCookieHeader("https://vote.weibo.com/")
             check(hasAuthenticatedCookie(cookie)) { "请先登录微博" }
             val connection = (URL("https://vote.weibo.com$path").openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
@@ -2100,26 +2115,65 @@ class WeiboWebSession(context: Context) {
         }
     }
 
-    suspend fun prepareAddAccount() {
-        setCookieSnapshotUpdatesEnabled(false)
-        withContext(Dispatchers.Main) {
+    private val accountLoginMutex = Mutex()
+
+    suspend fun addAccount(
+        store: WeiboAccountStore,
+        awaitLogin: suspend (CookieManager, String?) -> Boolean,
+    ): Boolean = accountLoginMutex.withLock {
+        val profileName = if (androidx.webkit.WebViewFeature.isFeatureSupported(
+                androidx.webkit.WebViewFeature.MULTI_PROFILE,
+            )) "account-login" else null
+        val manager = if (profileName != null) {
+            androidx.webkit.ProfileStore.getInstance().getOrCreateProfile(profileName).cookieManager
+        } else CookieManager.getInstance()
+        val previous = captureCookieSnapshot()
+        val updatesEnabled = cookieSnapshotUpdatesEnabled
+        var mainSessionChanged = false
+        var committed = false
+        fun suspendMainSession() {
+            mainSessionChanged = true
+            setCookieSnapshotUpdatesEnabled(false)
             webView.stopLoading()
             webView.loadUrl("about:blank")
             webView.onPause()
         }
-        clearAllCookies()
-    }
-
-    suspend fun resumeAfterAccountLogin() {
-        withContext(Dispatchers.Main) {
+        try {
+            // On older WebViews the login page must share the default cookie jar.
+            if (profileName == null) suspendMainSession()
+            clearAllCookies(manager)
+            if (!awaitLogin(manager, profileName) || !hasLoginCookie(manager)) return@withLock false
+            if (profileName != null) {
+                val incoming = captureCookieSnapshot(manager)
+                suspendMainSession()
+                clearAllCookies()
+                restoreCookieSnapshot(incoming)
+            }
             webView.onResume()
+            mweiboSessionReady = false
+            checkNotNull(persistCurrentAccount(store, makeActive = true)) { "无法验证登录账号" }
+            committed = true
+            true
+        } finally {
+            withContext(kotlinx.coroutines.NonCancellable) {
+                if (mainSessionChanged) {
+                    if (!committed) {
+                        clearAllCookies()
+                        restoreCookieSnapshot(previous)
+                        setCookieSnapshotUpdatesEnabled(updatesEnabled)
+                    }
+                    webView.onResume()
+                    openWeiboHome()
+                }
+                if (profileName != null) clearAllCookies(manager)
+            }
         }
     }
 
-    fun captureCookieSnapshot(): Map<String, String> {
-        CookieManager.getInstance().flush()
+    fun captureCookieSnapshot(manager: CookieManager = CookieManager.getInstance()): Map<String, String> {
+        manager.flush()
         return COOKIE_ORIGINS.mapNotNull { origin ->
-            CookieManager.getInstance().getCookie(origin)
+            manager.getCookie(origin)
                 ?.takeIf { it.isNotBlank() }
                 ?.let { origin to it }
         }.toMap()
@@ -2136,10 +2190,10 @@ class WeiboWebSession(context: Context) {
         manager.flush()
     }
 
-    suspend fun clearAllCookies() {
+    suspend fun clearAllCookies(manager: CookieManager = CookieManager.getInstance()) {
         suspendCancellableCoroutine { continuation ->
-            CookieManager.getInstance().removeAllCookies { success ->
-                CookieManager.getInstance().flush()
+            manager.removeAllCookies { success ->
+                manager.flush()
                 if (continuation.isActive) {
                     continuation.resume(success)
                 }
