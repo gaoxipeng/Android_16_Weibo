@@ -1999,6 +1999,7 @@ private class VideoPlaybackCoordinator {
     var peekPlaybackKey by mutableStateOf<String?>(null)
     var detailOverlayOpen by mutableStateOf(false)
     var detailHandoffActive by mutableStateOf(false)
+    var detailSourceVideoKey by mutableStateOf<String?>(null)
     var proactiveStashSignalKey by mutableStateOf<String?>(null)
     var autoScrollFloatingKey by mutableStateOf<String?>(null)
     private val sharedPlayersByMediaKey = mutableMapOf<String, androidx.media3.exoplayer.ExoPlayer>()
@@ -2196,6 +2197,7 @@ private class VideoPlaybackCoordinator {
     }
 
     fun beginDetailHandoff(playbackKey: String) {
+        detailSourceVideoKey = playbackKey
         pendingPeekHandoffKey = playbackKey
         inlineHandoffResumeKeys += playbackKey
         detailHandoffActive = true
@@ -2204,7 +2206,8 @@ private class VideoPlaybackCoordinator {
 
     fun isDetailHandoffTarget(playbackKey: String): Boolean =
         detailHandoffActive &&
-            pendingPeekHandoffKey?.let { matchesPlaybackKey(it, playbackKey) } == true
+            // Player adoption clears the pending key before the detail surface attaches.
+            (pendingPeekHandoffKey ?: detailSourceVideoKey)?.let { matchesPlaybackKey(it, playbackKey) } == true
 
     fun finishDetailHandoff(playbackKey: String) {
         if (detailHandoffActive &&
@@ -2215,7 +2218,8 @@ private class VideoPlaybackCoordinator {
     }
 
     fun completeDetailPlaybackHandoff(playbackKey: String) {
-        if (pendingPeekHandoffKey?.let { matchesPlaybackKey(it, playbackKey) } == true) {
+        if (isDetailHandoffTarget(playbackKey) ||
+            pendingPeekHandoffKey?.let { matchesPlaybackKey(it, playbackKey) } == true) {
             // Quoted cards and the original detail intentionally have distinct
             // surface owners. Transfer playback ownership before clearing the
             // temporary handoff, otherwise the detail immediately becomes inactive.
@@ -4186,6 +4190,10 @@ private fun isMediaInlineExpanded(
     val playbackKey = videoPlaybackKey(media, playbackOwnerId)
     val suppressedByDetailOverlay = !isDetailInlinePlayback &&
         videoCoordinator.shouldSuppressInlineForDetailOverlay(playbackKey)
+    // Keep the source grid laid out while the detail owns the actual player.
+    if (!isDetailInlinePlayback && videoCoordinator.detailOverlayOpen &&
+        videoCoordinator.detailSourceVideoKey == playbackKey
+    ) return true
     if (suppressedByDetailOverlay) return false
     if (videoCoordinator.fullscreenKey?.let { videoCoordinator.matchesPlaybackKey(it, playbackKey) } == true) {
         return false
@@ -4391,6 +4399,7 @@ fun WeiboApp() {
         // A retained detail under a user profile must not suppress that profile's videos.
         videoPlaybackCoordinator.detailOverlayOpen = selectedItem != null &&
             overlayTopKind(navOverlayStack) == OverlayTop.Detail
+        if (!videoPlaybackCoordinator.detailOverlayOpen) videoPlaybackCoordinator.detailSourceVideoKey = null
     }
     var navEnterPendingKind by remember { mutableStateOf<NavOverlayKind?>(null) }
     var navExitPendingKind by remember { mutableStateOf<NavOverlayKind?>(null) }
@@ -4801,6 +4810,11 @@ fun WeiboApp() {
         incrementGeneration: Boolean = true,
         retainMount: Boolean = false,
     ) {
+        // A retained profile can already be scrolling when the detail exit finishes.
+        // Its live lists and pager take precedence over the pre-navigation snapshot.
+        if (retainMount && !incrementGeneration && snapshot.mount === visitedProfileMount &&
+            snapshot.userId == visitedUserId
+        ) return
         visitedAlbumJob?.cancel()
         val switchingProfiles = incrementGeneration || snapshot.userId != visitedUserId
         if (switchingProfiles) {
@@ -5732,70 +5746,42 @@ fun WeiboApp() {
             .takeIf { it >= 0 }
     }
 
-    suspend fun onAlbumViewerPageChanged(index: Int) {
-        // Keep the album at its original scroll position while browsing. If the
-        // active image leaves the viewport, the close choreography below moves the
-        // list and shrinks the image together.
-    }
-
     suspend fun prepareAlbumViewerDismiss(index: Int) {
         val viewer = albumViewerState ?: return
         val image = viewer.images.getOrNull(index) ?: return
         val rowIndex = albumRowIndexForImage(image) ?: return
         val listState = albumListStateForViewer() ?: return
-        val rowVisible = listState.layoutInfo.visibleItemsInfo.any { it.index == rowIndex }
-        if (!shouldRepositionAlbumViewer(viewer.initialIndex, index, rowVisible)) return
+        val layout = listState.layoutInfo
+        val row = layout.visibleItemsInfo.firstOrNull { it.index == rowIndex }
+        val fullyVisible = row != null && row.offset >= layout.viewportStartOffset &&
+            row.offset + row.size <= layout.viewportEndOffset
+        if (!shouldRepositionAlbumViewer(viewer.initialIndex, index, fullyVisible) &&
+            (fullyVisible || albumDismissScrollTarget == null) &&
+            row != null && viewer.sourceBoundsByIndex[index] != null) return
 
-        val layoutInfo = listState.layoutInfo
-        val viewportHeight = (layoutInfo.viewportEndOffset - layoutInfo.viewportStartOffset).coerceAtLeast(1)
-        val densityValue = context.resources.displayMetrics.density.coerceAtLeast(1f)
-        val estimatedRowHeight = layoutInfo.visibleItemsInfo.firstOrNull()?.size
-            ?: (120f * densityValue).roundToInt()
-        val scrollingDown = rowIndex > viewer.albumScrollIndex
-        val targetOffset = if (scrollingDown) {
-            // LazyListState offsets are measured from the item's start; a
-            // positive value moves the item upward. Use a negative offset so
-            // the target row's bottom edge lands at the viewport bottom.
-            -(viewportHeight - estimatedRowHeight).coerceAtLeast(0)
+        // Reveal only the clipped edge. Keep the existing centering for My Album.
+        val viewport = layout.viewportEndOffset - layout.viewportStartOffset
+        val rowHeight = row?.size ?: layout.visibleItemsInfo.firstOrNull()?.size ?: 0
+        if (visitedUserId == null) {
+            listState.scrollToItem(rowIndex, -((viewport - rowHeight).coerceAtLeast(0) / 2))
         } else {
-            0
-        }
-        albumDismissScrollTarget = ScrollRestore(rowIndex, targetOffset)
-
-        // Give the viewer a provisional target immediately. As the animated list
-        // scroll composes the real tile, updateAlbumViewerAnchor replaces it with
-        // the exact window bounds, keeping both motions synchronized.
-        val template = viewer.sourceBoundsByIndex.values.firstOrNull()
-        if (template != null) {
-            val densityValue = context.resources.displayMetrics.density.coerceAtLeast(1f)
-            val gapPx = 6f * densityValue
-            val sourceIndex = viewer.initialIndex
-            val columnDelta = (index % 3) - (sourceIndex % 3)
-            val targetWidth = template.width.coerceAtLeast(1f)
-            val targetHeight = template.height.coerceAtLeast(1f)
-            val screenWidth = context.resources.displayMetrics.widthPixels.toFloat()
-            val screenHeight = context.resources.displayMetrics.heightPixels.toFloat()
-            val targetLeft = (template.left + columnDelta * (targetWidth + gapPx))
-                .coerceIn(0f, (screenWidth - targetWidth).coerceAtLeast(0f))
-            val targetTop = if (scrollingDown) {
-                (screenHeight - targetHeight - 24f * densityValue).coerceAtLeast(0f)
-            } else {
-                24f * densityValue
+            val below = row?.let { it.offset + it.size > layout.viewportEndOffset }
+                ?: (rowIndex > listState.firstVisibleItemIndex)
+            if (row == null) {
+                listState.scrollToItem(rowIndex, if (below) -(viewport - rowHeight).coerceAtLeast(0) else 0)
             }
-            albumViewerState = viewer.copy(
-                sourceBoundsByIndex = viewer.sourceBoundsByIndex + (
-                    index to Rect(
-                        left = targetLeft,
-                        top = targetTop,
-                        right = targetLeft + targetWidth,
-                        bottom = targetTop + targetHeight,
-                    )
-                ),
-            )
+            val measured = listState.layoutInfo
+            measured.visibleItemsInfo.firstOrNull { it.index == rowIndex }?.let { target ->
+                val delta = if (below) target.offset + target.size - measured.viewportEndOffset
+                    else target.offset - measured.viewportStartOffset
+                if (delta != 0 && !fullyVisible) listState.scrollBy(delta.toFloat())
+            }
         }
-        scope.launch {
-            listState.animateScrollToItem(rowIndex, targetOffset)
-        }
+        withFrameNanos { }
+        withFrameNanos { }
+        albumDismissScrollTarget = ScrollRestore(
+            listState.firstVisibleItemIndex, listState.firstVisibleItemScrollOffset,
+        )
     }
 
     fun dismissAlbumViewer() {
@@ -7388,6 +7374,7 @@ fun WeiboApp() {
         scrollToContentSection: Boolean,
         deferInitialLoad: Boolean = false,
         replacePlaceholder: Boolean = false,
+        hostItem: FeedItem? = null,
     ) {
         val isBodyLinkPlaceholder = item.id.startsWith(BodyLinkPlaceholderPrefix)
         feedRefreshHintGeneration += 1
@@ -7398,7 +7385,7 @@ fun WeiboApp() {
         activeDetailSourceBounds = null
         activeDetailSourceImage = null
         activeDetailSourceReturnImage = null
-        if (!isBodyLinkPlaceholder) prepareInlineVideoHandoffForDetail(resolved)
+        if (!isBodyLinkPlaceholder) prepareInlineVideoHandoffForDetail(resolved, hostItem)
         feedCardActionMenuController.dismiss()
         if (!replacePlaceholder) activeDetailInstanceKey = ++nextDetailInstanceKey
         val scroll = if (scrollToContentSection) {
@@ -7448,13 +7435,10 @@ fun WeiboApp() {
         section: DetailContentSection? = null,
         deferInitialLoad: Boolean = false,
     ) {
-        prepareInlineVideoHandoffForDetail(
-            resolveFeedItem(item),
-            hostItem?.let(::resolveFeedItem),
-        )
         pushNavigation(NavOverlayKind.Detail(resolveFeedItem(item).id)) {
             openDetailPrepared(
                 item = item,
+                hostItem = hostItem,
                 initialSection = section ?: DetailContentSection.Comments,
                 scrollToContentSection = section != null,
                 deferInitialLoad = deferInitialLoad,
@@ -7597,7 +7581,10 @@ fun WeiboApp() {
         val fromSearch = selectedItem == null && selectedTab == MainTab.Search && visitedUserId == null
         val fromMine = selectedItem == null && selectedTab == MainTab.Mine && visitedUserId == null
         val fromProfileCard = sourceBounds != null && navOverlayStack.lastOrNull() is NavOverlayKind.VisitedProfile
-        if (fromProfileCard) {
+        val playingSource = videoPlaybackCoordinator.activeKey?.let { key ->
+            key in feedItemInlinePlaybackKeys(hostItem ?: item)
+        } == true
+        if (fromProfileCard && !playingSource) {
             val sourceItem = hostItem ?: item
             val quoted = sourceItem.retweetedStatus
             val textLength = sourceItem.text.length + (quoted?.text?.length ?: 0)
@@ -7625,14 +7612,17 @@ fun WeiboApp() {
             // not leak into this separate transition (including the Likes tab).
             navTransitionCoordinator.setStandardPageUnderlayOffset(0f)
             if (sourceBounds != null) {
-                hiddenFeedCardId = item.id
+                val sourceId = if (hostItem != null && hostItem.id != item.id) {
+                    quotedPlaybackOwnerId(hostItem)
+                } else item.id
+                hiddenFeedCardId = sourceId
                 hiddenCardProfileMount = visitedProfileMount.takeIf {
                     overlayTopKind(navOverlayStack) == OverlayTop.VisitedProfile
                 }
                 hiddenCardFromMine = fromMine
                 if (fromFeed) {
                     preservedFeedSourceItem = hostItem ?: item
-                    hiddenHomeFeedCardId = item.id
+                    hiddenHomeFeedCardId = sourceId
                 }
             }
             if (fromFeed && sourceBounds != null) {
@@ -7642,10 +7632,6 @@ fun WeiboApp() {
                 feedBackdropFrozenForDetail = true
             }
             if (fromMine && sourceBounds != null) mineContentBackdrop.isFrozen = true
-            if (sourceBounds != null && selectedItem == null &&
-                selectedTab == MainTab.Search && visitedUserId == null) {
-                hiddenFeedCardId = item.id
-            }
             openDetailInternal(item, hostItem, section = section, deferInitialLoad = fromProfileCard && section == null)
             activeDetailSourceBounds = sourceBounds
             activeDetailSourceImage = image
@@ -9057,6 +9043,7 @@ fun WeiboApp() {
                             LocalFeedCardActionMenuController provides visitedProfileActionMenuController,
                             LocalProfileRetainedUi provides (mount.separateRetainedUi ?: LocalProfileRetainedUi.current),
                             LocalProfileUnderlay provides (retained != null),
+                            LocalImageReturnBarTop provides { Float.POSITIVE_INFINITY },
                             LocalHiddenFeedCardId provides remember(mount) {
                                 { hiddenFeedCardId.takeIf { hiddenCardProfileMount === mount } }
                             },
@@ -10580,7 +10567,11 @@ fun WeiboApp() {
                     // index callback as well would run dismissAlbumViewer twice
                     // and restore the album to its pre-viewer scroll position.
                     onDismissWithIndex = null,
-                    onPageChanged = ::onAlbumViewerPageChanged,
+                    onPageChanged = { index ->
+                        if (index != viewer.initialIndex || albumDismissScrollTarget != null) {
+                            prepareAlbumViewerDismiss(index)
+                        }
+                    },
                     onPrepareDismiss = ::prepareAlbumViewerDismiss,
                     session = session,
                     relatedPosts = relatedPosts,
@@ -12417,7 +12408,7 @@ private fun QuotedStatus(
     val resolvedMap = resolveEmoticonMap(emoticonMap, displayItem.collectEmoticons())
     val userTarget = item.authorId.takeIf { it.isNotBlank() } ?: item.authorName
     val quotedShape = RoundedCornerShape(8.dp)
-    val hideQuotedSource = isHiddenDetailSource(item.id)
+    val hideQuotedSource = isHiddenDetailSource(playbackOwnerId)
     ElevatedCard(
         modifier = modifier
             .fillMaxWidth()
@@ -14836,6 +14827,13 @@ private fun MediaStrip(
                     detailInlinePeekActive = detailInlinePeekActive,
                 )
             }
+            val sourceKey = videoCoordinator.detailSourceVideoKey
+            val continuingPlayback = sourceKey != null && videoMedias.any { media ->
+                val key = videoPlaybackKey(media, playbackOwnerId)
+                if (isDetailInlinePlayback) videoCoordinator.matchesPlaybackKey(sourceKey, key)
+                else sourceKey == key
+            } && (!isDetailInlinePlayback || activeInlineMedia == null ||
+                videoCoordinator.matchesPlaybackKey(sourceKey, videoPlaybackKey(activeInlineMedia, playbackOwnerId)))
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 if (videoMedias.size == 1) {
                     InlineVideoPlayer(
@@ -14846,7 +14844,7 @@ private fun MediaStrip(
                         onDetailClick = onDetailClick,
                         autoFloatingOnScrollAway = autoFloatingOnScrollAway,
                         showVideoTitle = showVideoTitle,
-                        animateCardAspectChange = true,
+                        animateCardAspectChange = !continuingPlayback,
                     )
                 } else {
                     LookaheadScope {
@@ -14855,7 +14853,7 @@ private fun MediaStrip(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .animateContentSize(
-                                    animationSpec = tween(
+                                        animationSpec = if (continuingPlayback) snap() else tween(
                                         durationMillis = 380,
                                         easing = FastOutSlowInEasing,
                                     ),
@@ -14878,7 +14876,7 @@ private fun MediaStrip(
                                             modifier = Modifier.animateBounds(
                                                 lookaheadScope = lookahead,
                                                 boundsTransform = { _, _ ->
-                                                    tween(
+                                                    if (continuingPlayback) snap() else tween(
                                                         durationMillis = 380,
                                                         easing = FastOutSlowInEasing,
                                                     )
@@ -15128,13 +15126,17 @@ private fun FullscreenImageViewer(
         if (onPrepareDismiss != null || returnScrollCoordinator.scrollByAction != null) {
             dismissPreparing = true
             scope.launch {
-                // Start the album list scroll and the image shrink in the same
-                // frame. The list publishes the real tile bounds while it moves;
-                // rememberUpdatedState then lets the morph target follow it.
-                onPrepareDismiss?.invoke(page)
+                if (onPrepareDismiss != null) {
+                    if (pagerState.isScrollInProgress || pagerState.currentPageOffsetFraction != 0f) {
+                        pagerState.scrollToPage(page)
+                    }
+                    onPrepareDismiss(page)
+                    withFrameNanos { }
+                    adjustedReturnBounds = latestSourceBoundsByIndex.value[page]
+                }
                 val bounds = latestSourceBoundsByIndex.value[page]
                 val barTop = returnBarTop()
-                if (bounds != null && barTop.isFinite() && bounds.bottom > barTop) {
+                if (onPrepareDismiss == null && bounds != null && barTop.isFinite() && bounds.bottom > barTop) {
                     val consumed = returnScrollCoordinator.scrollByAction?.invoke(bounds.bottom - barTop) ?: 0f
                     // The thumbnail can be hidden during the morph, delaying its
                     // bounds callback. Use the actual consumed scroll immediately.
@@ -17738,7 +17740,8 @@ private fun WeiboVideoSurface(
                 videoCoordinator.matchesPlaybackKey(it, playbackKey)
             } == true || videoCoordinator.isFullscreenHandoffPending(playbackKey)) return
         if (!videoCoordinator.shouldResumeInlineHandoff(playbackKey)) return
-        if (!videoCoordinator.isPlaybackKeyActive(playbackKey)) return
+        if (!videoCoordinator.isPlaybackKeyActive(playbackKey) &&
+            !(isDetailInlinePlayback && videoCoordinator.isDetailHandoffTarget(playbackKey))) return
         if (resumeAfterSurfaceAttach) return
         configureExistingPlayer(target)
         if (!isDetailInlinePlayback) {
@@ -18274,7 +18277,8 @@ private fun WeiboVideoSurface(
         if (!ownsOutput() || handingInlineOutputAway()) return@LaunchedEffect
         if (videoCoordinator.shouldResumeInlineHandoff(playbackKey)) {
             if (
-                videoCoordinator.isPlaybackKeyActive(playbackKey) &&
+                (videoCoordinator.isPlaybackKeyActive(playbackKey) ||
+                    (isDetailInlinePlayback && videoCoordinator.isDetailHandoffTarget(playbackKey))) &&
                 isViewportVisible &&
                 !resumeAfterSurfaceAttach
             ) {
@@ -25153,7 +25157,7 @@ private fun MineScreen(
                                                 // so a second upward swipe can continue scrolling.
                                             }
                                         },
-                                    contentPadding = PaddingValues(bottom = 96.dp),
+                                    contentPadding = PaddingValues(bottom = if (enableSettings) 96.dp else 0.dp),
                                 ) {
                                     if (albumRows.isEmpty() && (!albumRequestStarted ||
                                         albumLoading || albumLoadingMore || isLoading)) {
